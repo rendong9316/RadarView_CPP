@@ -302,8 +302,9 @@ DiagnosticsPanel::DiagnosticsPanel(const TrackStore *store, const RadarSiteStore
     , m_sites(sites)
 {
     setObjectName(QStringLiteral("diagnosticsPanel"));
+    m_refreshTimer.setSingleShot(true);
+    connect(&m_refreshTimer, &QTimer::timeout, this, &DiagnosticsPanel::refreshIfVisible);
     buildUi();
-    refreshAll();
 }
 
 DiagnosticsPanel::~DiagnosticsPanel() = default;
@@ -316,13 +317,13 @@ const trackdiag::TrackDiagBundle &DiagnosticsPanel::effectiveBundle() const
 void DiagnosticsPanel::setDiagBundle(const trackdiag::TrackDiagBundle *bundle)
 {
     m_bundle = bundle;
-    refreshAll();
+    invalidate();
 }
 
 void DiagnosticsPanel::setDetDataset(const Point3dDataset *detData)
 {
     m_detData = detData;
-    refreshAll();
+    invalidate();
 }
 
 // ---------------------------------------------------------------------------
@@ -504,8 +505,7 @@ QWidget *DiagnosticsPanel::buildFalseTrackTab()
     auto onSandboxChanged = [this]() {
         if (m_updatingSandbox)
             return;
-        syncConfigFromSandbox();
-        recomputeFalseTracks();
+        invalidateSandbox();
     };
     connect(m_spinMinQuality, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [onSandboxChanged](double) { onSandboxChanged(); });
     connect(m_spinMinAsscPct, QOverload<int>::of(&QSpinBox::valueChanged), this, [onSandboxChanged](int) { onSandboxChanged(); });
@@ -522,8 +522,7 @@ QWidget *DiagnosticsPanel::buildFalseTrackTab()
         m_spinMaxSuccLoss->setValue(def.maxSuccLoss);
         m_spinMinSnr->setValue(def.minMeanSnrDb);
         m_updatingSandbox = false;
-        syncConfigFromSandbox();
-        recomputeFalseTracks();
+        invalidateSandbox();
     });
 
     // ---- 2. 疑点航迹列表 ----
@@ -688,7 +687,7 @@ QWidget *DiagnosticsPanel::buildDisappearTab()
     lay->addWidget(topBox);
 
     connect(loadDetBtn, &QPushButton::clicked, this, &DiagnosticsPanel::loadDetPointsRequested);
-    connect(rescanBtn, &QPushButton::clicked, this, &DiagnosticsPanel::refreshAll);
+    connect(rescanBtn, &QPushButton::clicked, this, &DiagnosticsPanel::invalidate);
 
     // ---- 分段按钮切换 3 个子视图 ----
     QWidget *segBar = new QWidget(page);
@@ -995,12 +994,44 @@ QWidget *DiagnosticsPanel::buildOrphanFunnelSubView()
 //  数据刷新与 Tab 1「虚假航迹」逻辑
 // ---------------------------------------------------------------------------
 
-void DiagnosticsPanel::refreshAll()
+void DiagnosticsPanel::invalidate()
 {
+    m_dirty = Dirty::All;
+    scheduleRefresh();
+}
+
+void DiagnosticsPanel::invalidateSandbox()
+{
+    if (m_dirty == Dirty::None)
+        m_dirty = Dirty::Sandbox;
+    scheduleRefresh();
+}
+
+void DiagnosticsPanel::showEvent(QShowEvent *event)
+{
+    QWidget::showEvent(event);
+    scheduleRefresh();
+}
+
+void DiagnosticsPanel::scheduleRefresh()
+{
+    if (m_dirty != Dirty::None && isVisible() && !m_refreshTimer.isActive())
+        m_refreshTimer.start(0);
+}
+
+void DiagnosticsPanel::refreshIfVisible()
+{
+    if (!isVisible() || m_dirty == Dirty::None)
+        return;
+    const Dirty dirty = m_dirty;
+    m_dirty = Dirty::None;
+    ++m_refreshCount;
     syncConfigFromSandbox();
     recomputeFalseTracks();
-    updateDetStatusUi();
-    recomputeDisappearViews();
+    if (dirty == Dirty::All) {
+        updateDetStatusUi();
+        recomputeDisappearViews();
+    }
 }
 
 void DiagnosticsPanel::syncConfigFromSandbox()
@@ -2022,8 +2053,7 @@ void DiagnosticsPanel::setSandboxMinQuality(double q)
         return;
     const double clamped = qBound(m_spinMinQuality->minimum(), q, m_spinMinQuality->maximum());
     if (std::fabs(m_spinMinQuality->value() - clamped) < 1e-6) {
-        syncConfigFromSandbox();
-        recomputeFalseTracks();
+        invalidateSandbox();
         return;
     }
     m_spinMinQuality->setValue(clamped);

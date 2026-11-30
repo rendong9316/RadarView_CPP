@@ -2,6 +2,7 @@
 #define DIAGNOSTICSPANEL_H
 
 #include <QSet>
+#include <QTimer>
 #include <QVector>
 #include <QWidget>
 
@@ -38,9 +39,11 @@ public:
 
     void setDiagBundle(const trackdiag::TrackDiagBundle *bundle);
     void setDetDataset(const Point3dDataset *detData);
-    void refreshAll();
+    void invalidate();
 
     // ---- 供自检的查询与操作接口 ----
+    int refreshCount() const { return m_refreshCount; }
+    int detFrameCount() const { return m_detData ? m_detData->frames.size() : 0; }
     int falseTrackCount() const;
     int filteredFalseCount() const;
     int brokenTrackCount() const;
@@ -73,7 +76,13 @@ signals:
     void loadDetPointsRequested();
     void replaySeekRequested(qint64 timeMs);
 
+protected:
+    void showEvent(QShowEvent *event) override;
+
 private:
+    void invalidateSandbox();
+    void scheduleRefresh();
+    void refreshIfVisible();
     void buildUi();
     QWidget *buildFalseTrackTab();
     QWidget *buildDisappearTab();
@@ -104,6 +113,10 @@ private:
     const trackdiag::TrackDiagBundle *m_bundle = nullptr;
     const Point3dDataset *m_detData = nullptr;
     trackdiag::TrackDiagBundle m_emptyBundle;
+    enum class Dirty { None, Sandbox, All };
+    Dirty m_dirty = Dirty::All;
+    QTimer m_refreshTimer;
+    int m_refreshCount = 0;
 
     // 顶层双页
     QTabWidget *m_tabs = nullptr;

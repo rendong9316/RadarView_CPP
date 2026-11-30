@@ -179,6 +179,8 @@ void runDebugTest(MainWindow *w, const QString &mat, const QString &detDir, cons
                     finish();
                     return;
                 }
+                // 屏蔽加载完成时的 dataChanged，单独验证打开诊断面板的同步入口。
+                const bool signalsBlocked = pwin->blockSignals(true);
                 pwin->loadDetectionFiles(detFiles);
                 auto pollLoad = std::make_shared<QTimer>();
                 pollLoad->setInterval(100);
@@ -186,8 +188,41 @@ void runDebugTest(MainWindow *w, const QString &mat, const QString &detDir, cons
                     if (pwin->isLoading())
                         return;
                     pollLoad->stop();
+                    pwin->blockSignals(signalsBlocked);
                     check(pwin->frameCount() > 5,
                           QStringLiteral("点迹窗口加载完成：%1 帧").arg(pwin->frameCount()));
+                    DiagnosticsPanel *dp = w->diagnosticsPanel();
+                    check(dp != nullptr, QStringLiteral("Phase 4 诊断面板已创建"));
+                    if (!dp) {
+                        pwin->close();
+                        finish();
+                        return;
+                    }
+                    const int beforeOpen = dp->refreshCount();
+                    check(beforeOpen == 0, QStringLiteral("Phase 4 首次打开前诊断次数为 0"));
+                    QElapsedTimer openTimer;
+                    openTimer.start();
+                    w->activatePanel(PanelId::Diagnostics);
+                    QCoreApplication::processEvents();
+                    check(dp->detFrameCount() == pwin->frameCount() && dp->detFrameCount() > 0,
+                          QStringLiteral("打开诊断面板主动同步点迹：诊断 %1 帧，点迹窗口 %2 帧")
+                              .arg(dp->detFrameCount()).arg(pwin->frameCount()));
+                    const int afterOpen = dp->refreshCount();
+                    check(dp->isVisible() && afterOpen == beforeOpen + 1,
+                          QStringLiteral("Phase 4 首次打开只刷新一次（%1 → %2，耗时 %3 ms）")
+                              .arg(beforeOpen).arg(afterOpen).arg(openTimer.elapsed()));
+
+                    RadarSiteStore *rs = w->radarSites();
+                    const bool ppiVisible = rs->ppiVisible();
+                    emit pwin->dataChanged(); // 排队后立即收起，回调也须检查可见性
+                    w->closeSidebar();
+                    rs->setPpiVisible(!ppiVisible);
+                    emit pwin->dataChanged();
+                    rs->setPpiVisible(ppiVisible);
+                    QCoreApplication::processEvents();
+                    check(!dp->isVisible() && dp->refreshCount() == afterOpen,
+                          QStringLiteral("Phase 4 隐藏面板期间切换 PPI 和变更点迹均不刷新"));
+
                     // 未勾选同步时，主地图跳转不应改变点迹窗口当前帧
                     pwin->seekToFrame(0);
                     const qint64 midTime = pwin->dataset()->frames.at(pwin->frameCount() / 2).timeMs;
@@ -350,18 +385,15 @@ void runDebugTest(MainWindow *w, const QString &mat, const QString &detDir, cons
                                       .arg(falseItems.isEmpty() ? 0.0 : falseItems.last().suspicionScore, 0, 'f', 1));
 
                             w->activatePanel(PanelId::Diagnostics);
-                            DiagnosticsPanel *dp = w->diagnosticsPanel();
-                            check(dp != nullptr && w->activePanel() == int(PanelId::Diagnostics),
-                                  QStringLiteral("Phase 4 打开航迹诊断面板（activePanel=%1）").arg(w->activePanel()));
-                            if (!dp) {
-                                pwin->close();
-                                finish();
-                                return;
-                            }
+                            emit pwin->dataChanged();
+                            QCoreApplication::processEvents();
+                            check(dp->isVisible() && dp->refreshCount() == afterOpen + 1,
+                                  QStringLiteral("Phase 4 重开面板合并同轮多次失效，只刷新一次"));
                             dp->setCurrentTab(0);
                             check(dp->currentTab() == 0 && dp->falseTrackCount() == 84,
                                   QStringLiteral("Phase 4 诊断面板 Tab 1 虚假航迹列表=%1 条").arg(dp->falseTrackCount()));
                             dp->setSandboxMinQuality(0.5);
+                            QCoreApplication::processEvents();
                             const int filteredCnt = dp->filteredFalseCount();
                             const int mutedCnt = layer->mutedTracks().size();
                             check(filteredCnt > 0 && mutedCnt == filteredCnt,
