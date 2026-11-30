@@ -21,6 +21,8 @@
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
+#include <QOpenGLContext>
+#include <QOpenGLFramebufferObject>
 #include <QTemporaryFile>
 #include <QTextStream>
 #include <QTimer>
@@ -30,6 +32,126 @@
 #include <memory>
 
 namespace selftest {
+
+// 独立 framebuffer 只画航迹。读取线段中点像素，覆盖 ES2 实际上传、时间比较和绘制。
+static void testTrackCacheLifetime(GlobeWidget *g, const std::function<void(bool, const QString &)> &check)
+{
+    g->makeCurrent();
+    QOpenGLFunctions *gl = g->context()->functions();
+    const QSize size(256, 128);
+    QOpenGLFramebufferObject target(size);
+    TrackLayer layer;
+    if (!target.bind() || !layer.initialize(gl)) {
+        check(false, QStringLiteral("缓存回归离屏初始化：%1").arg(layer.shaderLog()));
+        layer.cleanup();
+        return;
+    }
+    TrackStore store;
+    layer.setStore(&store);
+    const QVector3D eye(3, 0, 0);
+    layer.setEye(eye);
+    QMatrix4x4 mvp;
+    mvp.ortho(-0.5f, 0.5f, -0.25f, 0.25f, 0.1f, 10.0f);
+    mvp.lookAt(eye, QVector3D(), QVector3D(0, 0, 1));
+    auto draw = [&]() {
+        target.bind();
+        gl->glViewport(0, 0, size.width(), size.height());
+        gl->glClearColor(0, 0, 0, 1);
+        gl->glClear(GL_COLOR_BUFFER_BIT);
+        layer.draw(mvp, size, 1);
+    };
+    const QPoint center(128, 64);
+    auto centerLit = [&]() {
+        GLubyte pixel[4] = {};
+        gl->glReadPixels(center.x(), center.y(), 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
+        return qMax(pixel[0], qMax(pixel[1], pixel[2])) > 80;
+    };
+    const qint64 jan2025 = 1735689600000LL;
+    const qint64 jan2026 = 1767225600000LL;
+    auto track = [](const QString &file, qint64 start) {
+        Track t;
+        t.id = file;
+        t.fileName = file;
+        t.source = TrackSource::Radar;
+        TrackPoint p;
+        p.t = start;
+        p.lon = -14;
+        t.points.append(p);
+        p.t += 1000;
+        p.lon = 14;
+        t.points.append(p);
+        t.rawPoints = t.points;
+        for (TrackPoint &point : t.rawPoints)
+            point.t += 5000;
+        return t;
+    };
+    const Track early = track(QStringLiteral("2025"), jan2025);
+    const Track late = track(QStringLiteral("2026"), jan2026);
+    const QString group = QStringLiteral("Radar::2026");
+    store.addTracks({early});
+    draw();
+    store.addTracks({late});
+    layer.setPointDotTracks({0, 1});
+    draw();
+    for (RadarPointMode mode : {RadarPointMode::Associated, RadarPointMode::Smooth}) {
+        layer.setRadarPointMode(mode);
+        draw();
+    }
+    check(layer.liveGeometryBuffers() == 4 && layer.peakGeometryBuffers() == 4,
+          QStringLiteral("两组同时替换线段与点迹时 VBO 峰值=%1（四份有效缓冲）").arg(layer.peakGeometryBuffers()));
+    auto pick = [&]() { return layer.pick(mvp, eye, size, center, 4); };
+    pick();
+    const quint64 uploads = layer.pointDotUploadCount();
+    const quint64 projections = layer.pickRebuildCount();
+    store.removeTracks({early.key()});
+    layer.setPointDotTracks({0});
+    draw();
+    check(pick() == 0 && layer.pointDotUploadCount() == uploads && layer.pickRebuildCount() == projections,
+          QStringLiteral("删除首轨后保留轨迹：点迹上传 %1 -> %2，拾取重投影 %3 -> %4")
+              .arg(uploads).arg(layer.pointDotUploadCount()).arg(projections).arg(layer.pickRebuildCount()));
+    check(layer.groupBaseTime(group) == jan2026, QStringLiteral("跨年删除后剩余文件原点=%1").arg(layer.groupBaseTime(group)));
+    layer.setReplay(true, jan2026);
+    draw();
+    const bool earlyVisible = centerLit();
+    layer.setReplay(true, jan2026 + 1000);
+    draw();
+    check(!earlyVisible && centerLit(), QStringLiteral("逐秒回放：线段中点在终点前一秒不可见，到时可见"));
+
+    int index = -1;
+    layer.setTimeFilter(true, jan2026 + 1000, jan2026 + 1000);
+    const QPoint end(190, 64);
+    check(!layer.pickPointDot(mvp, eye, size, end, 0, &index), QStringLiteral("时间筛选待绘制时无过期点命中"));
+    draw();
+    check(layer.pickPointDot(mvp, eye, size, end, 0, &index) && index == 1, QStringLiteral("筛选重绘后命中原始点序号 1"));
+    layer.setTimeFilter(false, 0, 0);
+    for (int n = 0; n < 4; ++n) {
+        layer.setRadarPointMode(n % 2 ? RadarPointMode::Smooth : RadarPointMode::Associated);
+        draw();
+        check(layer.groupBaseTime(group) == jan2026 + (n % 2 ? 0 : 5000)
+                  && layer.liveGeometryBuffers() == 2 && layer.peakGeometryBuffers() == 4,
+              QStringLiteral("切换点列 %1：原点 %2，存活/峰值 VBO %3/%4")
+                  .arg(n).arg(layer.groupBaseTime(group)).arg(layer.liveGeometryBuffers()).arg(layer.peakGeometryBuffers()));
+    }
+    Track sameFile = track(late.fileName, jan2025);
+    sameFile.id = early.id;
+    for (TrackPoint &p : sameFile.points)
+        p.lat = 70;
+    store.addTracks({sameFile});
+    layer.setReplay(true, jan2026);
+    draw();
+    const bool longGroupEarly = centerLit();
+    layer.setReplay(true, jan2026 + 1000);
+    draw();
+    check(layer.groupBaseTime(group) == jan2025 && !longGroupEarly && centerLit(),
+          QStringLiteral("单个文件组跨度一年时仍区分相邻秒"));
+    store.clear();
+    draw();
+    check(pick() == -1 && !layer.pickPointDot(mvp, eye, size, end, 0, &index)
+              && layer.cachedPickTrackCount() == 0 && layer.liveGeometryBuffers() == 0,
+          QStringLiteral("清空后航迹与点拾取均为空，拾取缓存和几何 VBO 归零"));
+    check(gl->glGetError() == GL_NO_ERROR, QStringLiteral("跨年回放专项 GL 错误数 0"));
+    layer.cleanup();
+}
 
 // 调试态势专项自检：RadarView.exe --debugtest <track.mat> <detPointDir> [adsb.csv]
 // 使用真实 data/ 数据验证 Phase 1/2/3 新增能力，日志写 debugtest.log
@@ -75,7 +197,8 @@ void runDebugTest(MainWindow *w, const QString &mat, const QString &detDir, cons
         };
         QTimer::singleShot(30, *poll);
     };
-    auto finish = [st]() {
+    auto finish = [st, g, check]() {
+        testTrackCacheLifetime(g, check);
         st->out << (st->failures == 0 ? "RESULT OK" : "RESULT FAILED")
                 << " (" << st->failures << " failures, " << st->clock.elapsed() << " ms)\n";
         st->out.flush();

@@ -125,6 +125,11 @@ public:
     quint64 staticRebuildCount() const { return m_staticRebuilds; } // 累计重建的文件组数
     quint64 groupRebuildCount(const QString &key) const { return m_groupRebuilds.value(key); }
     quint64 pointDotUploadCount() const { return m_ptDotUploads; }
+    qint64 groupBaseTime(const QString &key) const;
+    quint64 pickRebuildCount() const { return m_pickRebuilds; }
+    int cachedPickTrackCount() const { return m_pick.size(); }
+    int liveGeometryBuffers() const { return m_liveGeometryBuffers; }
+    int peakGeometryBuffers() const { return m_peakGeometryBuffers; }
     int visibleTrackCount() const { return m_visibleTracks; }   // 上一帧显示端点的航迹数
     bool hoverDrawn() const { return m_hoverDrawn; }  // 上一帧是否画了悬停高亮
 
@@ -149,7 +154,7 @@ private:
         QVector<int> members;          // 组内顺序与 pieces 一一对应
         QVector<QVector<Piece>> pieces;
         QVector<Batch> batches;        // Piece::batch 是组内下标
-        qint64 baseTime = 0;           // 保留 VBO 时也保留时间原点
+        qint64 baseTime = 0;           // 该组当前点列的最早时刻（空组为 0）
     };
     // 拾取缓存：与静态线段相同的折线顶点（含细分点）、每个顶点所属线段的结束时刻、包围盒
     struct PickTrack {
@@ -168,6 +173,8 @@ private:
     void syncStaticGroups();
     void rebuildGroup(Group &group);
     void releaseBatches(Group &group);
+    GLuint createGeometryBuffer();
+    void deleteGeometryBuffer(GLuint vbo);
     const QVector<Piece> &trackPieces(int i) const { return m_groups[m_trackGroup[i]].pieces[m_trackSlot[i]]; }
     void rebuildDynamic();
     int groupIndex(const QString &key) const;
@@ -194,7 +201,9 @@ private:
     QHash<QString, bool> m_hidden;       // 被用户隐藏的组（重建后保持）
     QVector<int> m_trackGroup;           // 每条航迹所属组
     QVector<int> m_trackSlot;            // 每条航迹在组内的位置
+    QVector<QString> m_trackKeys;        // 当前下标到稳定的 Track::key 的映射
     int m_segments = 0;
+    int m_liveGeometryBuffers = 0, m_peakGeometryBuffers = 0;
     quint64 m_staticRebuilds = 0;
     QHash<QString, quint64> m_groupRebuilds;
 
@@ -223,6 +232,7 @@ private:
 
     // 点迹
     struct DotTrack {
+        QString key;
         int track = -1, firstPoint = 0, count = 0;
         GLuint vbo = 0;
         QVector<TrackPoint> input;
@@ -230,7 +240,7 @@ private:
         QVector<QVector3D> pos;
     };
     int dotShownCount(const DotTrack &d) const;
-    QVector<int> m_ptDotTracks;
+    QVector<QString> m_ptDotKeys;
     QVector<DotTrack> m_ptDots;
     quint64 m_ptDotUploads = 0;
     bool m_ptDotsGcj = false;
@@ -263,7 +273,8 @@ private:
     QVector<TrackHeadSpan> m_headSpans;      // m_headVbo 中每条航迹对应的头部段范围
     bool m_hoverDrawn = false;
 
-    mutable QVector<PickTrack> m_pick;
+    mutable QHash<QString, PickTrack> m_pick;
+    mutable quint64 m_pickRebuilds = 0;
     mutable quint64 m_pickVersion = ~quint64(0);
 };
 
