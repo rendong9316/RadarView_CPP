@@ -281,8 +281,15 @@ MainWindow::MainWindow(QWidget *parent)
     Theme::instance()->setId(m_statusBar->theme().id);
     connect(m_statusBar, &AppStatusBar::themeChanged, Theme::instance(), &Theme::setId);
     connect(m_globe, &GlobeWidget::cameraChanged, this, &MainWindow::saveCamera);
+    QString previousUploadWarning;
     connect(m_globe, &GlobeWidget::viewStatusChanged, m_statusBar,
-            [this](double h, double lon, double lat, int fps, bool hasCoord) {
+            [this, previousUploadWarning](double h, double lon, double lat, int fps, bool hasCoord) mutable {
+                const QString warning = m_globe->trackLayer()->uploadWarning();
+                if (warning != previousUploadWarning) {
+                    if (!warning.isEmpty() || m_statusBar->errorText() == previousUploadWarning)
+                        m_statusBar->setError(warning);
+                    previousUploadWarning = warning;
+                }
                 m_statusBar->setViewStatus(h, lon, lat, fps, hasCoord);
                 const RadarSite *site = m_radarSites ? m_radarSites->activeSite() : nullptr;
                 double aLat = 0.0, aLon = 0.0;

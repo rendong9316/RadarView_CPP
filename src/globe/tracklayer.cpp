@@ -314,6 +314,7 @@ bool TrackLayer::ensureQuadIndices()
         qWarning("TrackLayer index upload failed (%d/%d)", m_indexFailures, kMaxUploadAttempts);
         return false;
     }
+    m_indexFailures = 0;
     m_gl->glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
     return true;
 }
@@ -330,7 +331,8 @@ void TrackLayer::cleanup()
     m_pick.clear();
     m_pickVersion = ~quint64(0);
     m_builtTracks.clear();
-    m_segments = 0;
+    m_segments = m_visibleTracks = m_ptDotsDrawn = 0;
+    m_endpoints.clear();
     for (const DotTrack &dot : qAsConst(m_ptDots))
         deleteGeometryBuffer(dot.vbo);
     m_ptDots.clear();
@@ -365,12 +367,18 @@ bool TrackLayer::uploadBuffer(GLuint &buffer, GLenum target, const void *data, q
         if (error == GL_NO_ERROR && m_gl->glIsBuffer(buffer)) {
             m_gl->glBufferData(target, bytes, data, usage);
             error = m_gl->glGetError();
-            const bool geometry = target == GL_ARRAY_BUFFER && usage == GL_STATIC_DRAW;
-            if (error == GL_NO_ERROR && context->isValid() && !(geometry && m_uploadsBeforeFailure == 0)) {
-                if (geometry && m_uploadsBeforeFailure > 0)
+#ifdef RADARVIEW_WITH_SELFTEST
+            const UploadForTest kind = target == GL_ELEMENT_ARRAY_BUFFER ? UploadForTest::Index
+                                     : usage == GL_STREAM_DRAW ? UploadForTest::Dynamic : UploadForTest::Geometry;
+            if (kind == m_injectedUpload && m_uploadsBeforeFailure >= 0 && error == GL_NO_ERROR) {
+                if (m_uploadsBeforeFailure == 0)
+                    error = GL_OUT_OF_MEMORY;
+                else
                     --m_uploadsBeforeFailure;
-                return true;
             }
+#endif
+            if (error == GL_NO_ERROR && context->isValid())
+                return true;
         }
     }
     if (error != GL_NO_ERROR)
@@ -390,15 +398,40 @@ GLuint TrackLayer::uploadGeometry(const void *data, qintptr bytes)
     return vbo;
 }
 
-void TrackLayer::setForceUploadFailureForTest(bool on, int successfulUploads)
+QString TrackLayer::uploadWarning() const
 {
-    m_uploadsBeforeFailure = on ? qMax(0, successfulUploads) : -1;
-    if (!on) {
-        for (Group &group : m_groups)
+    if (m_indexFailures >= kMaxUploadAttempts)
+        return QStringLiteral("航迹索引上传失败，已暂停绘制航迹。按 F5 重试");
+    if (m_dynamicFailures >= kMaxUploadAttempts)
+        return QStringLiteral("航迹端点和回放头部上传失败，已暂停绘制这两项。按 F5 重试");
+    return QString();
+}
+
+void TrackLayer::retryFailedUploads()
+{
+    m_indexFailures = 0;
+    if (m_dynamicFailures) {
+        m_dynamicFailures = 0;
+        m_dynamicDirty = true;
+    }
+    for (Group &group : m_groups) {
+        if (group.uploadFailures) {
             group.uploadFailures = 0;
-        m_groupsPending = true;
+            m_groupsPending = true;
+        }
     }
 }
+
+#ifdef RADARVIEW_WITH_SELFTEST
+void TrackLayer::setForceUploadFailureForTest(bool on, int successfulUploads, UploadForTest kind)
+{
+    m_injectedUpload = kind;
+    m_uploadsBeforeFailure = on ? qMax(0, successfulUploads) : -1;
+    // 索引测试在解除故障后仍须由实际输入变化重新启动。
+    if (!on && kind != UploadForTest::Index)
+        retryFailedUploads();
+}
+#endif
 
 void TrackLayer::deleteGeometryBuffer(GLuint vbo)
 {
@@ -502,6 +535,8 @@ bool TrackLayer::isGroupVisible(const QString &groupKey) const
 
 void TrackLayer::setReplay(bool active, qint64 timeMs)
 {
+    if (active != m_replay || timeMs != m_replayTime)
+        m_dynamicFailures = 0;
     m_replay = active;
     m_replayTime = timeMs;
     m_dynamicDirty = true;
@@ -1086,10 +1121,19 @@ void TrackLayer::draw(const QMatrix4x4 &mvp, const QSize &viewportPx, float dpr)
     if (!isReady() || !m_store)
         return;
     m_uploadRetry = false;
+    const bool inputsChanged = m_store->version() != m_inputVersion || m_builtSceneGcj != m_sceneGcj
+                            || m_builtRadarMode != m_radarMode;
+    if (inputsChanged)
+        syncStaticGroups();
+    if ((inputsChanged || mvp != m_lastMvp || viewportPx != m_lastViewport) && (m_indexFailures || m_dynamicFailures)) {
+        m_indexFailures = 0;
+        m_dynamicFailures = 0;
+        m_dynamicDirty = true;
+    }
+    m_lastMvp = mvp;
+    m_lastViewport = viewportPx;
     if (!ensureQuadIndices())
         return;
-    if (m_store->version() != m_inputVersion || m_builtSceneGcj != m_sceneGcj || m_builtRadarMode != m_radarMode)
-        syncStaticGroups();
     if (m_ptDotsDirty)
         syncPointDots();
     if (m_groupsPending)
@@ -1415,7 +1459,7 @@ int TrackLayer::pick(const QMatrix4x4 &mvp, const QVector3D &eye, const QSizeF &
                      const QPointF &pos, float tolPx) const
 {
     // 图层还没按最新数据重建过（尚未绘制）时不拾取，避免下标与分组对不上
-    if (!m_store || m_inputVersion != m_store->version() || m_groups.isEmpty())
+    if (!m_quadIbo || !m_store || m_inputVersion != m_store->version() || m_groups.isEmpty())
         return -1;
     ensurePickCache();
     ensureRanges();
@@ -1491,6 +1535,9 @@ int TrackLayer::pick(const QMatrix4x4 &mvp, const QVector3D &eye, const QSizeF &
             prevOk = curOk;
         }
 
+        // 动态上传按帧发布。失败时端点表已清空，静态线段仍可单独命中。
+        if (m_endpoints.isEmpty())
+            continue;
         // 端点（回放时为插值位置）和回放头部段；端点按圆点半径算命中
         const QVector<TrackPoint> &pts = trackPoints(tracks[i]);
         if (pts.isEmpty() || m_lo[i] > m_hi[i])
@@ -1554,7 +1601,7 @@ bool TrackLayer::hasPointDots(int track) const
 bool TrackLayer::pickPointDot(const QMatrix4x4 &mvp, const QVector3D &eye, const QSizeF &viewport,
                               const QPointF &pos, int track, int *pointIndex) const
 {
-    if (!m_store || m_ptDotsDirty || m_inputVersion != m_store->version())
+    if (!m_quadIbo || !m_store || m_ptDotsDirty || m_inputVersion != m_store->version())
         return false;
     const float w = float(qMax(1.0, viewport.width())), h = float(qMax(1.0, viewport.height()));
     const float threshold = qMax(m_ptDotPx + 30.0f, 60.0f);

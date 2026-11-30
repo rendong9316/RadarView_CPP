@@ -88,7 +88,26 @@ static void testTrackCacheLifetime(GlobeWidget *g, const std::function<void(bool
     const Track early = track(QStringLiteral("2025"), jan2025);
     const Track late = track(QStringLiteral("2026"), jan2026);
     const QString group = QStringLiteral("Radar::2026");
+    auto pick = [&]() { return layer.pick(mvp, eye, size, center, 4); };
+    using Upload = TrackLayer::UploadForTest;
+    layer.setForceUploadFailureForTest(true, 0, Upload::Index);
     store.addTracks({early});
+    draw();
+    const bool retryIndex = layer.needsUploadRetry();
+    draw();
+    layer.setForceUploadFailureForTest(false, 0, Upload::Index);
+    draw();
+    check(retryIndex && !layer.needsUploadRetry() && !centerLit() && pick() < 0
+              && layer.visibleTrackCount() == 0 && layer.staticRebuildCount() == 0
+              && !layer.uploadWarning().isEmpty() && layer.builtVersion() != store.version(),
+          QStringLiteral("索引连续两次失败：停画、停止拾取和重试，产生状态栏提示"));
+    layer.setRadarPointMode(RadarPointMode::Associated);
+    draw();
+    check(centerLit() && pick() == 0 && layer.visibleTrackCount() == 1 && layer.staticRebuildCount() == 1
+              && layer.builtVersion() == store.version() && layer.uploadWarning().isEmpty()
+              && gl->glGetError() == GL_NO_ERROR,
+          QStringLiteral("切换点列后恢复索引、发布新几何、拾取与像素，GL 错误数 0"));
+    layer.setRadarPointMode(RadarPointMode::Smooth);
     draw();
     store.addTracks({late});
     layer.setPointDotTracks({0, 1});
@@ -99,7 +118,6 @@ static void testTrackCacheLifetime(GlobeWidget *g, const std::function<void(bool
     }
     check(layer.liveGeometryBuffers() == 4 && layer.peakGeometryBuffers() == 4,
           QStringLiteral("两组同时替换线段与点迹时 VBO 峰值=%1（四份有效缓冲）").arg(layer.peakGeometryBuffers()));
-    auto pick = [&]() { return layer.pick(mvp, eye, size, center, 4); };
     pick();
     const quint64 uploads = layer.pointDotUploadCount();
     const quint64 projections = layer.pickRebuildCount();
@@ -198,6 +216,51 @@ static void testTrackCacheLifetime(GlobeWidget *g, const std::function<void(bool
         check(!before && centerLit(), QStringLiteral("跨年块边界 %1 → %2 ms 相邻帧像素可区分")
                   .arg(offset - 1).arg(offset));
     }
+    store.clear();
+    Track single = late;
+    single.points.resize(1);
+    single.points[0].lon = 0;
+    store.addTracks({single});
+    layer.setReplay(false, 0);
+    draw();
+    const bool initialDot = centerLit() && pick() == 0;
+    layer.setForceUploadFailureForTest(true, 0, Upload::Dynamic);
+    layer.setReplay(true, jan2026);
+    draw();
+    check(initialDot && !centerLit() && pick() < 0 && layer.endpoints().isEmpty() && layer.needsUploadRetry(),
+          QStringLiteral("动态上传失败：单点航迹端点像素和拾取同时消失"));
+    layer.setForceUploadFailureForTest(false, 0, Upload::Dynamic);
+    draw();
+    check(centerLit() && pick() == 0 && layer.visibleTrackCount() == 1 && !layer.needsUploadRetry(),
+          QStringLiteral("动态上传解除故障后首帧恢复端点和拾取"));
+    layer.setForceUploadFailureForTest(true, 0, Upload::Dynamic);
+    layer.setReplay(true, jan2026 + 1);
+    draw();
+    draw();
+    draw();
+    const bool paused = !layer.needsUploadRetry() && !layer.uploadWarning().isEmpty() && pick() < 0;
+    mvp.scale(1.1f);
+    draw();
+    const bool cameraRetried = layer.needsUploadRetry() && pick() < 0;
+    draw();
+    layer.setReplay(true, jan2026 + 2);
+    draw();
+    check(paused && cameraRetried && layer.needsUploadRetry() && pick() < 0,
+          QStringLiteral("动态重试耗尽后相机和回放时刻变化均重新尝试"));
+    layer.setForceUploadFailureForTest(false, 0, Upload::Dynamic);
+    draw();
+
+    store.clear();
+    store.addTracks({late});
+    layer.setForceUploadFailureForTest(true, 0, Upload::Dynamic);
+    layer.setReplay(true, jan2026 + 500);
+    draw();
+    const bool missingHead = !centerLit() && pick() < 0;
+    layer.setReplay(true, jan2026 + 1000);
+    draw();
+    check(missingHead && centerLit() && pick() == 0 && layer.endpoints().isEmpty(),
+          QStringLiteral("动态失败时插值头部不可拾取，已走完的静态线段仍可见且可拾取"));
+    layer.setForceUploadFailureForTest(false, 0, Upload::Dynamic);
     check(gl->glGetError() == GL_NO_ERROR, QStringLiteral("跨年回放专项 GL 错误数 0"));
     layer.cleanup();
 }

@@ -122,7 +122,12 @@ public:
     bool isReady() const { return m_lineProg && m_dotProg; }
     int segmentCount() const { return m_segments; }   // 已上传的静态线段数
     bool needsUploadRetry() const { return m_uploadRetry; }
-    void setForceUploadFailureForTest(bool on, int successfulUploads = 0);
+    QString uploadWarning() const;
+    void retryFailedUploads();
+#ifdef RADARVIEW_WITH_SELFTEST
+    enum class UploadForTest { Geometry, Index, Dynamic };
+    void setForceUploadFailureForTest(bool on, int successfulUploads = 0, UploadForTest kind = UploadForTest::Geometry);
+#endif
     quint64 builtVersion() const { return m_builtVersion; }
     quint64 staticRebuildCount() const { return m_staticRebuilds; } // 累计重建的文件组数
     quint64 groupRebuildCount(const QString &key) const { return m_groupRebuilds.value(key); }
@@ -202,7 +207,12 @@ private:
     RadarPointMode m_radarMode = RadarPointMode::Smooth;
     const TrackStore *m_store = nullptr;
     bool m_uploadRetry = false, m_groupsPending = true;
+    QMatrix4x4 m_lastMvp;
+    QSize m_lastViewport;
+#ifdef RADARVIEW_WITH_SELFTEST
+    UploadForTest m_injectedUpload = UploadForTest::Geometry;
     int m_uploadsBeforeFailure = -1;
+#endif
     int m_indexFailures = 0, m_dynamicFailures = 0;
     quint64 m_inputVersion = ~quint64(0);
     quint64 m_builtVersion = ~quint64(0);
