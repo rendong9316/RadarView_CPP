@@ -25,6 +25,7 @@
 #include <QPainter>
 #include <QPushButton>
 #include <QScrollArea>
+#include <QSignalBlocker>
 #include <QVBoxLayout>
 #include <algorithm>
 #include <cmath>
@@ -853,6 +854,22 @@ void FilterPanel::clickClear()
     m_error->hide();
     syncUi();
     emit changed();
+}
+
+void FilterPanel::resetAllFilters()
+{
+    if (m_lasso)
+        m_lasso->clearAll();
+    *m_state = TrackFilterState();
+    for (int i = 0; i < 3; ++i) {
+        const QSignalBlocker blocker(m_pcCheck[i]);
+        m_pcCheck[i]->setChecked(false);
+        m_pcMin[i]->clear();
+        m_pcMax[i]->clear();
+    }
+    // 复用时间输入框和日历的清理逻辑，在所有条件复位后一次保存。
+    const QSignalBlocker blocker(this);
+    clickClear();
 }
 
 QString FilterPanel::errorText() const

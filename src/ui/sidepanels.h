@@ -50,6 +50,7 @@ public:
     void setSpatialLasso(SpatialLasso *lasso);       // 地图套索状态（按钮/面积显示联动）
     void setShowRawSource(bool show);                // 无历史 RadarRaw 数据时隐藏 Raw 行
     void refreshUi();                                // 外部改了 TrackFilterState 后刷新界面
+    void resetAllFilters();                          // 全局重置，地图由主窗口统一刷新
 
     // ---- 自检用 ----
     void setInputs(qint64 startMs, qint64 endMs);

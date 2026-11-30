@@ -887,6 +887,10 @@ void MainWindow::resetReplayRange()
 // 地图显示集合（App.vue displayTracks）：管理面板可见集合 > 单独显示 > 筛选结果；软删除的已从内存移除
 void MainWindow::applyDisplay()
 {
+#ifdef RADARVIEW_WITH_SELFTEST
+    if (app::testMode())
+        setProperty("applyDisplayCount", property("applyDisplayCount").toInt() + 1);
+#endif
     TrackLayer *layer = m_globe->trackLayer();
     const QSet<QString> &vis = m_manage->visibleKeys();
     // 清理已不存在于内存中的孤立键
@@ -1229,18 +1233,16 @@ void MainWindow::setRadarPointMode(RadarPointMode mode)
 // 并恢复显示被隐藏的数据源，让画面回到全部数据原样显示
 void MainWindow::resetAllFilters()
 {
-    if (m_filterPanel) {
-        m_filterPanel->clickClear();                                // 时间
-        for (TrackSource s : { TrackSource::Adsb, TrackSource::Radar, TrackSource::RadarRaw })
-            m_filterPanel->setPointCount(s, false, -1, -1);         // 航迹点长度
-        m_filterPanel->clickSpatialClear();                         // 空间套索
-        m_filterPanel->refreshUi();
+    {
+        // 管理表格和工具栏会随下方的 clickResetFilters 一起刷新。
+        const QSignalBlocker blocker(m_manage);
+        m_manage->clearVisible();
     }
+    m_filterPanel->resetAllFilters();
     m_isoKeys.clear();                      // 地图单独显示 / 多选对比
     m_globe->clearFocusPoint();
     m_diagPanel->disableSandboxMute();
     m_globe->clearDiagnosticsOverlay();
-    m_manage->clearVisible();               // 管理系统可见集合（单独显示）
     m_manage->clearHighlights();
     if (m_managePanel)
         m_managePanel->clickResetFilters(); // 管理系统的查询条件 + 分页

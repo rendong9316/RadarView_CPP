@@ -980,25 +980,54 @@ void runTrackTest(MainWindow *w, const QString &csv, const QString &mat)
                                                   QStringLiteral("清空所有点迹显示：右键显示的航迹点迹被全部取消"));
                                         }
                                         if (resetAll) {
-                                            w->filterPanel()->setPointCount(TrackSource::Adsb, true, 100, -1);
+                                            FilterPanel *filters = w->filterPanel();
+                                            const TrackFilterState *state = w->filterPanelState();
+                                            ManageState *manage = w->manageState();
+                                            SpatialLasso *lasso = w->spatialLasso();
+                                            filters->setInputs(store->minTime(), store->maxTime());
+                                            filters->clickApply();
+                                            for (TrackSource s : { TrackSource::Adsb, TrackSource::Radar, TrackSource::RadarRaw })
+                                                filters->setPointCount(s, true, 2, 100);
                                             w->isolateTrack(1);
                                             QStringList visKeys;
                                             for (int i = 0; i < qMin(5, store->size()); ++i)
                                                 visKeys << store->tracks().at(i).key();
-                                            w->manageState()->showAll(visKeys);
+                                            manage->showAll(visKeys);
+                                            const TrackPoint &p = store->tracks().first().points.first();
+                                            lasso->activate();
+                                            lasso->addVertex(p.lat - 0.05, p.lon - 0.05);
+                                            lasso->addVertex(p.lat - 0.05, p.lon + 0.05);
+                                            lasso->addVertex(p.lat + 0.05, p.lon);
+                                            lasso->closePolygon();
+                                            manage->addHighlight(store->tracks().first().id);
+                                            w->managePanel()->setSearchText(QStringLiteral("no matches"));
+                                            manage->page = 2;
                                             if (hideAll)
                                                 hideAll->trigger();     // 再全部隐藏
+                                            check(state->hasSpatialFilter() && manage->spatialQueryActive()
+                                                      && state->timeActive && !manage->highlighted().isEmpty()
+                                                      && !manage->visibleKeys().isEmpty() && w->displayedTrackCount() == visKeys.size(),
+                                                  QStringLiteral("重置前套索、时间、高亮与可见集合均已生效"));
+                                            const int before = w->property("applyDisplayCount").toInt();
                                             resetAll->trigger();
-                                            int shownChipsNow = 0;
-                                            const QStringList chipsNow = sb->sourceTexts();
-                                            for (const QString &s : chipsNow)
-                                                if (!s.startsWith(QStringLiteral("off ")))
-                                                    ++shownChipsNow;
+                                            const int calls = w->property("applyDisplayCount").toInt() - before;
+                                            check(calls == 1, QStringLiteral("重置所有筛选调用 applyDisplay %1 次（期望 1）").arg(calls));
+                                            check(!state->hasSpatialFilter() && state->spatialPolygon.isEmpty()
+                                                      && lasso->vertices().isEmpty() && !lasso->isActive() && !lasso->isClosed()
+                                                      && !manage->spatialQueryActive() && manage->spatialKeys().isEmpty(),
+                                                  QStringLiteral("重置后空间几何判定条件关闭、套索顶点与管理空间查询清空"));
+                                            check(!state->timeActive && state->timeMin == 0 && state->timeMax == 0,
+                                                  QStringLiteral("重置后时间筛选清空"));
+                                            for (const TrackFilterState::PointCount &pc : state->pc)
+                                                check(!pc.enabled && pc.min == -1 && pc.max == -1, QStringLiteral("重置后点数筛选与上下限清空"));
+                                            check(manage->highlighted().isEmpty() && manage->filter.searchText.isEmpty()
+                                                      && manage->page == 1 && w->managePanel()->totalCount() == store->size()
+                                                      && !w->managePanel()->spatialChipVisible(),
+                                                  QStringLiteral("重置后管理面板清除高亮与查询，并回到全库第一页"));
                                             check(w->displayedTrackCount() == store->size()
                                                       && w->isolatedTrack() < 0
-                                                      && w->manageState()->visibleKeys().isEmpty()
-                                                      && !w->filterPanelState()->pc[0].enabled
-                                                      && shownChipsNow == chipsNow.size()
+                                                      && manage->visibleKeys().isEmpty()
+                                                      && shownChips() == sb->sourceTexts().size()
                                                       && (!hideAll || hideAll->text() == QStringLiteral("隐藏所有数据源")),
                                                   QStringLiteral("重置所有筛选：%1 条全部显示、单独显示/可见集合/点数筛选清空、数据源恢复显示")
                                                       .arg(w->displayedTrackCount()));
