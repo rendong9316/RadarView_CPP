@@ -291,8 +291,16 @@ void Point3dWindow::setTrackColorProvider(
 
 void Point3dWindow::refreshOverlayColors()
 {
-    reloadOverlaysFromKeys();       // 颜色在 overlayFromTrack 里由提供者取当前文件色
-    updateStatus();
+    bool changed = false;
+    for (TrackOverlay &track : m_data.tracks) {
+        const QColor color = m_colorProvider ? m_colorProvider(track.source, track.fileName) : QColor();
+        if (color != track.color) {
+            track.color = color;
+            changed = true;
+        }
+    }
+    if (changed)
+        m_canvas->update();
 }
 
 void Point3dWindow::reloadOverlaysFromKeys()
@@ -302,8 +310,14 @@ void Point3dWindow::reloadOverlaysFromKeys()
     if (!m_trackKeys.isEmpty() && !m_data.frames.isEmpty() && trackdb::isOpen()) {
         const double rangeScale = setting("point3d.track_range_scale", 1.0).toDouble();
         const int minLen = qMax(1, setting("point3d.min_track_length", 4).toInt());
+#ifdef RADARVIEW_WITH_SELFTEST
+        ++m_overlayDbLoads;
+#endif
         const QVector<Track> tracks = trackdb::loadTracks(m_trackKeys);
         for (const Track &t : tracks) {
+#ifdef RADARVIEW_WITH_SELFTEST
+            ++m_overlayGeometryBuilds;
+#endif
             TrackOverlay ov;
             const QColor color = m_colorProvider ? m_colorProvider(t.source, t.fileName)
                                                  : QColor();

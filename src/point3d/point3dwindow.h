@@ -49,8 +49,12 @@ public:
 
     // 航迹颜色提供者：与主窗口地图上的文件颜色保持一致
     void setTrackColorProvider(const std::function<QColor(TrackSource, const QString &)> &provider);
-    // 数据源颜色在右键菜单里改了：按新的文件颜色重载叠加航迹（保持地图 ↔ 点迹窗口实时一致）
+    // 按当前文件色更新已加载的叠加航迹并请求重绘。
     void refreshOverlayColors();
+#ifdef RADARVIEW_WITH_SELFTEST
+    int overlayDbLoads() const { return m_overlayDbLoads; }
+    int overlayGeometryBuilds() const { return m_overlayGeometryBuilds; }
+#endif
     // 从数据库选择航迹（按 BatchNo 与主窗口联动）
     void chooseTracksFromDb();
 
@@ -152,6 +156,10 @@ private:
     QStringList m_pendingFiles;
     QStringList m_files;
     QStringList m_trackKeys;             // 已选航迹的 Track::key()（从数据库选择）
+#ifdef RADARVIEW_WITH_SELFTEST
+    int m_overlayDbLoads = 0;
+    int m_overlayGeometryBuilds = 0;
+#endif
     int m_skippedTracks = 0;             // 与点迹时间窗对不上、被忽略的航迹条数（一致性校验结果）
     QVector<LinkedTrackRef> m_linkedSelection;   // 地图当前的选中/筛选（重载数据后重新套用）
     std::function<QColor(TrackSource, const QString &)> m_colorProvider;

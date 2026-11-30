@@ -241,6 +241,53 @@ int runPointTest(const QString &input, const QString &trackFile)
             check(overlayRaw > 0,
                   QStringLiteral("同一 MAT 的关联点列（assc）也可叠加（%1 点）").arg(overlayRaw));
 
+            if (!data.tracks.isEmpty()) {
+                const TrackOverlay &sample = data.tracks.first();
+                const QString batchFile = sample.fileName;
+                QString dbError;
+                check(trackdb::open(&dbError), QStringLiteral("打开改色测试库 %1").arg(dbError));
+                DbSaveJob save(batchFile, sample.source, tracks);
+                save.start();
+                save.wait();
+                check(save.ok(), QStringLiteral("改色测试航迹已写入临时库"));
+                const QString key = sample.id + QStringLiteral("::") + trackSourceName(sample.source)
+                                  + QStringLiteral("::") + batchFile;
+                QJsonObject session;
+                session.insert(QStringLiteral("files"), QJsonArray::fromStringList(files));
+                session.insert(QStringLiteral("tracks"), QJsonArray{key});
+                const QVariant minLength = app::settings().value(QStringLiteral("point3d.min_track_length"), 4);
+                app::setValue(QStringLiteral("point3d.min_track_length"), 1);
+                QColor color(Qt::blue);
+                Point3dWindow first, second;
+                for (auto *w : {&first, &second}) {
+                    w->setTrackColorProvider([&color](TrackSource, const QString &) { return color; });
+                    w->restoreSession(session);
+                }
+                clock.restart();
+                while ((first.isLoading() || second.isLoading()) && clock.elapsed() < 60000)
+                    QApplication::processEvents(QEventLoop::AllEvents, 10);
+                color = QColor(Qt::yellow);
+                for (auto *w : {&first, &second}) {
+                    const QVector<TrackOverlay> before = w->dataset()->tracks;
+                    const int reads = w->overlayDbLoads();
+                    const int builds = w->overlayGeometryBuilds();
+                    w->refreshOverlayColors();
+                    const auto &after = w->canvas()->dataset()->tracks;
+                    const int readDelta = w->overlayDbLoads() - reads;
+                    const int buildDelta = w->overlayGeometryBuilds() - builds;
+                    check(reads == 1 && builds == 1 && readDelta == 0 && buildDelta == 0,
+                          QStringLiteral("改色前查库/重建 %1/%2，改色增加 %3/%4")
+                              .arg(reads).arg(builds).arg(readDelta).arg(buildDelta));
+                    check(before.size() == 1 && after.size() == 1 && before.first().color == Qt::blue
+                              && after.first().color == color
+                              && before.first().points.isSharedWith(after.first().points)
+                              && before.first().rawPoints.isSharedWith(after.first().rawPoints),
+                          QStringLiteral("画布读到新航迹色，平滑和关联点列均复用原数据"));
+                }
+                app::setValue(QStringLiteral("point3d.min_track_length"), minLength);
+                trackdb::close();
+            }
+
             // 时间窗完全对不上的航迹：不能被硬贴到首/末帧画成假航迹
             Track farTrack;
             farTrack.id = QStringLiteral("RADAR-99999");
