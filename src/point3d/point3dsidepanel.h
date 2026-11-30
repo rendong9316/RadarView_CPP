@@ -48,6 +48,7 @@ public:
 
     // 内嵌叠加航迹列表：刷新列表项 / 同步高亮行
     void refreshTrackList(const QSet<QString> &hiddenKeys, int highlightedBatch = -1);
+    void updateTrackColors(const QHash<QString, QColor> &colors);
     void setHighlightedTrackBatch(int batchNo);
 
     // 区域筛选：每个三轴视图各存一套（切换视图时原样恢复）

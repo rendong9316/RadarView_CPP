@@ -22,6 +22,7 @@ class QTimer;
 
 class Point3dAdvancedPanel;
 class Point3dCanvas;
+class Point3dContinuityJob;
 class Point3dImportJob;
 class Point3dSidePanel;
 
@@ -52,8 +53,13 @@ public:
 
     // 航迹颜色提供者：与主窗口地图上的文件颜色保持一致
     void setTrackColorProvider(const std::function<QColor(TrackSource, const QString &)> &provider);
-    // 数据源颜色在右键菜单里改了：按新的文件颜色重载叠加航迹（保持地图 ↔ 点迹窗口实时一致）
+    // 按当前文件色更新已加载的叠加航迹并请求重绘。
     void refreshOverlayColors();
+#ifdef RADARVIEW_WITH_SELFTEST
+    int overlayDbLoads() const { return m_overlayDbLoads; }
+    int overlayGeometryBuilds() const { return m_overlayGeometryBuilds; }
+    void failNextContinuityStartForTest() { m_failNextContinuityStart = true; }
+#endif
     // 从数据库选择航迹（按 BatchNo 与主窗口联动）
     void chooseTracksFromDb();
 
@@ -67,6 +73,7 @@ public:
     qint64 minTime() const { return m_data.minTime; }
     qint64 maxTime() const { return m_data.maxTime; }
     bool isLoading() const { return m_job != nullptr; }
+    bool isRecomputingContinuity() const { return m_continuityJob || m_continuityPending; }
     void cancelImport();
     void loadDetectionFiles(const QStringList &paths);
     QStringList importedFiles() const { return m_files; }
@@ -94,6 +101,7 @@ public:
     void setCurrentFrame(int index);
 
 signals:
+    void continuityRecomputed();
     void closed();
     void dataChanged();
     void trackFocusChanged(int batchNo, TrackSource source, qint64 t0, qint64 t1);
@@ -109,6 +117,8 @@ private:
     void setSidePanelPage(int page, bool show);   // 0=设置 1=高级
     void syncViewMenuChecks(Point3dViewMode mode);
     void recomputeContinuityNow(const ContinuityConfig &cfg);
+    void startPendingContinuity();
+    void cancelContinuity();
     void importDetections();
     void onImportDone();
     void exportCanvasImage();
@@ -158,6 +168,17 @@ private:
     bool m_applyingMasterTime = false;
 
     Point3dDataset m_data;
+    Point3dContinuityJob *m_continuityJob = nullptr;
+    ContinuityConfig m_continuityConfig;
+    quint64 m_continuityVersion = 0;
+    quint64 m_continuityDataRevision = 0;
+    bool m_continuityPending = false;    // 最新请求尚未成功回填，导入中断重算时保留
+    bool m_continuityStartFailed = false;
+#ifdef RADARVIEW_WITH_SELFTEST
+    int m_overlayDbLoads = 0;
+    int m_overlayGeometryBuilds = 0;
+    bool m_failNextContinuityStart = false;
+#endif
     quint64 m_datasetRevision = 0;
     Point3dImportJob *m_job = nullptr;
     QStringList m_pendingFiles;

@@ -32,7 +32,8 @@ struct NeighbourFit {
 // 在若干邻帧中找与当前点最连续的候选（对应 MATLAB bestTemporalNeighbour）
 NeighbourFit bestTemporalNeighbour(double curRange, double curDoppler, double curAzimuth,
                                    double curFrame, const QVector<int> &frameIndices,
-                                   const QVector<DetPointFrame> &frames, const ContinuityConfig &cfg)
+                                   const QVector<DetPointFrame> &frames, const ContinuityConfig &cfg,
+                                   const Point3dCancelFn &cancelled)
 {
     NeighbourFit best;
     double bestD2 = std::numeric_limits<double>::infinity();
@@ -41,7 +42,10 @@ NeighbourFit bestTemporalNeighbour(double curRange, double curDoppler, double cu
         const double frameDelta = nf.zValue - curFrame;
         if (frameDelta == 0.0)
             continue;
+        int candidates = 0;
         for (const DetPointItem &p : nf.points) {
+            if ((++candidates % 1024) == 0 && cancelled && cancelled())
+                return best;
             const double rangeRate = (double(p.range) - curRange) / (frameDelta * cfg.rangeScale);
             const double dopplerRate = (double(p.vr) - curDoppler) / (frameDelta * cfg.dopplerScale);
             const double azimuthRate = wrapAzimuth(double(p.az) - curAzimuth)
@@ -289,12 +293,8 @@ void computeContinuity(QVector<DetPointFrame> &frames, const ContinuityConfig &c
     int lastPct = -1;
 
     for (int k = 0; k < n; ++k) {
-        if (cancelled && cancelled()) {
-            // 取消：剩余帧保持 0，不清空已算好的结果
-            for (int j = k; j < n; ++j)
-                frames[j].continuity.fill(0.0f, frames[j].points.size());
+        if (cancelled && cancelled())
             return;
-        }
 
         DetPointFrame &cur = frames[k];
         cur.continuity.resize(cur.points.size());
@@ -306,11 +306,13 @@ void computeContinuity(QVector<DetPointFrame> &frames, const ContinuityConfig &c
 
         const double curFrame = cur.zValue;
         for (int i = 0; i < cur.points.size(); ++i) {
+            if (cancelled && cancelled())
+                return;
             const DetPointItem &p = cur.points.at(i);
             const NeighbourFit prev = bestTemporalNeighbour(p.range, p.vr, p.az, curFrame,
-                                                           prevIdx, frames, cfg);
+                                                           prevIdx, frames, cfg, cancelled);
             const NeighbourFit next = bestTemporalNeighbour(p.range, p.vr, p.az, curFrame,
-                                                           nextIdx, frames, cfg);
+                                                           nextIdx, frames, cfg, cancelled);
             const double snrScore = 1.0 / (1.0 + std::exp(-(double(p.snr) - 7.0) / 3.0));
             const double snrWeight = 0.35 + 0.65 * snrScore;
             double score = 0.0;
