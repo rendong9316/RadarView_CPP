@@ -18,6 +18,8 @@
 #include "trackparsers.h"
 #include "trackpointdialog.h"
 
+#include <QAbstractSpinBox>
+#include <QCheckBox>
 #include <QCoreApplication>
 #include <QDir>
 #include <QElapsedTimer>
@@ -536,6 +538,10 @@ void runDebugTest(MainWindow *w, const QString &mat, const QString &detDir, cons
                                         check(dp->refreshCount() == beforeContinuity + 1 && same,
                                               QStringLiteral("连续性重算刷新一次，漏批链与新数据一致（%1 条）").arg(expected.size()));
 
+                                        g->grab(); // 连同子控件中的地图叠加层一起重绘
+                                        check(g->diagnosticsItemsDrawn() == 0,
+                                              QStringLiteral("连续性重算后地图自动清除旧漏批链（%1 个图元）")
+                                                  .arg(g->diagnosticsItemsDrawn()));
                                         g->clearDiagnosticsOverlay();
                                         w->isolateTrack(-1);
                                         w->closeSidebar();
@@ -570,6 +576,31 @@ void runDebugTest(MainWindow *w, const QString &mat, const QString &detDir, cons
                                             check(imported && expectedKeys.size() > beforeDelete.size() && mutedKeys() == expectedKeys
                                                       && dp->refreshCount() == beforeChanges,
                                                   QStringLiteral("隐藏期间导入航迹，灰显补齐为 %1 条且未刷新诊断表").arg(expectedKeys.size()));
+                                            auto thresholds = [dp]() {
+                                                QVector<double> values;
+                                                for (const auto *spin : dp->findChildren<QAbstractSpinBox *>(QStringLiteral("diagSpin")))
+                                                    values.append(spin->property("value").toDouble());
+                                                return values;
+                                            };
+                                            const auto oldThresholds = thresholds();
+                                            const auto *mute = dp->findChild<QCheckBox *>(QStringLiteral("diagCheck"));
+                                            const bool wasEnabled = mute && mute->isChecked() && !layer->mutedTracks().isEmpty();
+                                            w->resetAllFilters();
+                                            check(wasEnabled && !mute->isChecked() && layer->mutedTracks().isEmpty()
+                                                      && oldThresholds.contains(0.5) && thresholds() == oldThresholds,
+                                                  QStringLiteral("重置所有筛选关闭沙盒灰显，地图灰显为空并保留全部门限"));
+                                            QString unmutedKey;
+                                            for (const Track &tr : store->tracks()) {
+                                                if (!expectedKeys.contains(tr.key())) {
+                                                    unmutedKey = tr.key();
+                                                    break;
+                                                }
+                                            }
+                                            w->manageState()->softDelete(QStringList() << unmutedKey, QStringLiteral("重置后删除"));
+                                            QCoreApplication::processEvents();
+                                            check(!unmutedKey.isEmpty() && store->indexOf(unmutedKey) < 0
+                                                      && layer->mutedTracks().isEmpty() && mute && !mute->isChecked(),
+                                                  QStringLiteral("重置后删除无关航迹，旧灰显保持关闭"));
                                             pwin->close();
                                             check(g->glErrorCount() == 0,
                                                   QStringLiteral("全程 OpenGL 错误数=%1").arg(g->glErrorCount()));

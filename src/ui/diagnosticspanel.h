@@ -41,6 +41,7 @@ public:
     void diagBundleMerged(const trackdiag::TrackDiagBundle &changes);
     void setDetDataset(const Point3dDataset *detData, quint64 revision);
     void tracksChanged();
+    void disableSandboxMute();
     void invalidate();
 
     // ---- 供自检的查询与操作接口 ----
@@ -74,6 +75,7 @@ signals:
     void gateAutopsyOverlayChanged(const trackdiag::GateAutopsyResult &res, bool visible);
     void fragmentOverlayChanged(int idxA, int idxB, bool visible);
     void orphanClusterSelected(const trackdiag::OrphanDetCluster &cluster);
+    void diagnosticsSelectionCleared();
     void focusPoint3dRegionRequested(double rMin, double rMax, double vMin, double vMax,
                                      double azMin, double azMax, int frameStart, int frameEnd);
     void loadDetPointsRequested();
@@ -102,6 +104,7 @@ private:
 
     void updateDetStatusUi();
     void recomputeDisappearViews();
+    void clearDisappearSelection();
     void rebuildBrokenTable();
     void rebuildFragmentTable();
     void rebuildOrphanTable();

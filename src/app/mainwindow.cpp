@@ -208,6 +208,8 @@ MainWindow::MainWindow(QWidget *parent)
             m_globe, &GlobeWidget::setGateAutopsyOverlay);
     connect(m_diagPanel, &DiagnosticsPanel::fragmentOverlayChanged,
             m_globe, &GlobeWidget::setFragmentBridgeOverlay);
+    connect(m_diagPanel, &DiagnosticsPanel::diagnosticsSelectionCleared,
+            m_globe, &GlobeWidget::clearDiagnosticsOverlay);
     connect(m_diagPanel, &DiagnosticsPanel::orphanClusterSelected, this,
             [this](const trackdiag::OrphanDetCluster &cl) {
                 m_globe->setOrphanClusterOverlay(cl, activeDiagDetDataset(), true);
@@ -1236,7 +1238,7 @@ void MainWindow::resetAllFilters()
     }
     m_isoKeys.clear();                      // 地图单独显示 / 多选对比
     m_globe->clearFocusPoint();
-    m_globe->trackLayer()->setMutedTracks(QSet<int>());
+    m_diagPanel->disableSandboxMute();
     m_globe->clearDiagnosticsOverlay();
     m_manage->clearVisible();               // 管理系统可见集合（单独显示）
     m_manage->clearHighlights();

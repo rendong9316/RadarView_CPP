@@ -350,7 +350,13 @@ void DiagnosticsPanel::setDetDataset(const Point3dDataset *detData, quint64 revi
         return;
     m_detData = detData;
     m_detRevision = revision;
+    clearDisappearSelection();
     invalidate();
+}
+
+void DiagnosticsPanel::disableSandboxMute()
+{
+    m_chkMuteFiltered->setChecked(false);
 }
 
 // ---------------------------------------------------------------------------
@@ -1094,7 +1100,8 @@ void DiagnosticsPanel::recomputeFalseTracks()
     int filteredCnt = 0;
     m_muteByKey.clear();
     for (const trackdiag::FalseTrackItem &it : qAsConst(m_falseItems)) {
-        m_muteByKey.insert(it.trackKey, {m_store->tracks().at(it.trackIndex).storeRevision, it.filteredOut});
+        if (m_chkMuteFiltered->isChecked())
+            m_muteByKey.insert(it.trackKey, {m_store->tracks().at(it.trackIndex).storeRevision, it.filteredOut});
         if (it.filteredOut)
             ++filteredCnt;
     }
@@ -1192,6 +1199,8 @@ void DiagnosticsPanel::emitCurrentMutedTracks()
                 muted.insert(i);
         }
         m_muteByKey.swap(current);
+    } else {
+        m_muteByKey.clear();
     }
     emit mutedTracksChanged(muted);
 }
@@ -1484,17 +1493,25 @@ void DiagnosticsPanel::updateDetStatusUi()
                                   .arg(fmtClockShort(t0), fmtClockShort(t1)));
 }
 
+void DiagnosticsPanel::clearDisappearSelection()
+{
+    if (m_selectedBrokenRow < 0 && m_selectedFragmentRow < 0 && m_selectedOrphanRow < 0)
+        return;
+    m_selectedBrokenRow = -1;
+    m_selectedFragmentRow = -1;
+    m_selectedOrphanRow = -1;
+    m_lastAutopsy = trackdiag::GateAutopsyResult();
+    emit diagnosticsSelectionCleared();
+}
+
 void DiagnosticsPanel::recomputeDisappearViews()
 {
+    clearDisappearSelection();
     const RadarSite *activeSite = m_sites ? m_sites->activeSite() : nullptr;
 
     m_brokenItems.clear();
     m_fragmentPairs.clear();
     m_orphanClusters.clear();
-    m_lastAutopsy = trackdiag::GateAutopsyResult();
-    m_selectedBrokenRow = -1;
-    m_selectedFragmentRow = -1;
-    m_selectedOrphanRow = -1;
 
     if (m_store && m_store->size() > 0) {
         m_brokenItems = trackdiag::findBrokenTracks(*m_store, effectiveBundle(), activeSite);
