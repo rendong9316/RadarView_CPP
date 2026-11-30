@@ -65,6 +65,7 @@ public:
     void setLoading(bool loading, int percent);
     void setPersisting(bool persisting);        // 后台写数据库中：显示「保存中」
     QString loadingText() const;
+    void setUploadWarning(const QString &message);
     void setError(const QString &message);     // 空串表示清除
 
     void setTheme(const QString &id);           // 会写入设置 theme
@@ -83,6 +84,7 @@ public:
     QString fpsText() const;
     QString trackCountText() const;
     QString errorText() const;
+    QString uploadWarningText() const;
     QStringList sourceTexts() const;            // "ADS-B:2900"，隐藏的加前缀 "off "
     bool isLoadingShown() const;
     bool areReplayControlsShown() const;        // 播放按钮和进度条（任何时候都应显示）
@@ -138,6 +140,7 @@ private:
 
     statusbar_detail::Spinner *m_spinner = nullptr;
     QLabel *m_loading = nullptr;
+    statusbar_detail::ErrorTag *m_uploadWarning = nullptr;
     statusbar_detail::ErrorTag *m_error = nullptr;
     QLabel *m_height = nullptr;
     QLabel *m_lonLat = nullptr;

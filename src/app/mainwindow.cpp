@@ -285,6 +285,7 @@ MainWindow::MainWindow(QWidget *parent)
     connect(m_globe, &GlobeWidget::cameraChanged, this, &MainWindow::saveCamera);
     connect(m_globe, &GlobeWidget::viewStatusChanged, m_statusBar,
             [this](double h, double lon, double lat, int fps, bool hasCoord) {
+                m_statusBar->setUploadWarning(m_globe->trackLayer()->uploadWarning());
                 m_statusBar->setViewStatus(h, lon, lat, fps, hasCoord);
                 const RadarSite *site = m_radarSites ? m_radarSites->activeSite() : nullptr;
                 double aLat = 0.0, aLon = 0.0;

@@ -3,6 +3,7 @@
 #include "apppaths.h"
 #include "appstatusbar.h"
 #include "diagnosticspanel.h"
+#include "drawingcontroller.h"
 #include "globewidget.h"
 #include "mainwindow.h"
 #include "managepanel.h"
@@ -19,14 +20,22 @@
 #include "trackpointdialog.h"
 
 #include <QAbstractSpinBox>
+#include <QApplication>
 #include <QCheckBox>
 #include <QComboBox>
 #include <QCoreApplication>
+#include <QFileDialog>
+#include <QKeyEvent>
+#include <QLineEdit>
+#include <QMessageBox>
+#include <QTemporaryDir>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
 #include <QMouseEvent>
+#include <QOpenGLContext>
+#include <QOpenGLFramebufferObject>
 #include <QTemporaryFile>
 #include <QTextStream>
 #include <QTimer>
@@ -37,11 +46,287 @@
 
 namespace selftest {
 
+// 独立 framebuffer 只画航迹。读取线段中点像素，覆盖 ES2 实际上传、时间比较和绘制。
+static void testTrackCacheLifetime(GlobeWidget *g, const std::function<void(bool, const QString &)> &check)
+{
+    g->makeCurrent();
+    QOpenGLFunctions *gl = g->context()->functions();
+    const QSize size(256, 128);
+    QOpenGLFramebufferObject target(size);
+    TrackLayer layer;
+    if (!target.bind() || !layer.initialize(gl)) {
+        check(false, QStringLiteral("缓存回归离屏初始化：%1").arg(layer.shaderLog()));
+        layer.cleanup();
+        return;
+    }
+    TrackStore store;
+    layer.setStore(&store);
+    const QVector3D eye(3, 0, 0);
+    layer.setEye(eye);
+    QMatrix4x4 mvp;
+    mvp.ortho(-0.5f, 0.5f, -0.25f, 0.25f, 0.1f, 10.0f);
+    mvp.lookAt(eye, QVector3D(), QVector3D(0, 0, 1));
+    auto draw = [&]() {
+        target.bind();
+        gl->glViewport(0, 0, size.width(), size.height());
+        gl->glClearColor(0, 0, 0, 1);
+        gl->glClear(GL_COLOR_BUFFER_BIT);
+        layer.draw(mvp, size, 1);
+    };
+    const QPoint center(128, 64);
+    auto centerLit = [&]() {
+        GLubyte pixel[4] = {};
+        gl->glReadPixels(center.x(), center.y(), 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
+        return qMax(pixel[0], qMax(pixel[1], pixel[2])) > 80;
+    };
+    const qint64 jan2025 = 1735689600000LL;
+    const qint64 jan2026 = 1767225600000LL;
+    auto track = [](const QString &file, qint64 start) {
+        Track t;
+        t.id = file;
+        t.fileName = file;
+        t.source = TrackSource::Radar;
+        TrackPoint p;
+        p.t = start;
+        p.lon = -14;
+        t.points.append(p);
+        p.t += 1000;
+        p.lon = 14;
+        t.points.append(p);
+        t.rawPoints = t.points;
+        for (TrackPoint &point : t.rawPoints)
+            point.t += 5000;
+        return t;
+    };
+    const Track early = track(QStringLiteral("2025"), jan2025);
+    const Track late = track(QStringLiteral("2026"), jan2026);
+    const QString group = QStringLiteral("Radar::2026");
+    auto pick = [&]() { return layer.pick(mvp, eye, size, center, 4); };
+    using Upload = TrackLayer::UploadForTest;
+    layer.setForceUploadFailureForTest(true, 0, Upload::Index);
+    store.addTracks({early});
+    draw();
+    const bool retryIndex = layer.needsUploadRetry();
+    draw();
+    layer.setForceUploadFailureForTest(false, 0, Upload::Index);
+    draw();
+    check(retryIndex && !layer.needsUploadRetry() && !centerLit() && pick() < 0
+              && layer.visibleTrackCount() == 0 && layer.staticRebuildCount() == 0
+              && !layer.uploadWarning().isEmpty() && layer.builtVersion() != store.version(),
+          QStringLiteral("索引连续两次失败：停画、停止拾取和重试，产生状态栏提示"));
+    layer.setRadarPointMode(RadarPointMode::Associated);
+    draw();
+    check(centerLit() && pick() == 0 && layer.visibleTrackCount() == 1 && layer.staticRebuildCount() == 1
+              && layer.builtVersion() == store.version() && layer.uploadWarning().isEmpty()
+              && gl->glGetError() == GL_NO_ERROR,
+          QStringLiteral("切换点列后恢复索引、发布新几何、拾取与像素，GL 错误数 0"));
+    layer.setRadarPointMode(RadarPointMode::Smooth);
+    draw();
+    store.addTracks({late});
+    layer.setPointDotTracks({0, 1});
+    draw();
+    for (RadarPointMode mode : {RadarPointMode::Associated, RadarPointMode::Smooth}) {
+        layer.setRadarPointMode(mode);
+        draw();
+    }
+    check(layer.liveGeometryBuffers() == 4 && layer.peakGeometryBuffers() == 4,
+          QStringLiteral("两组同时替换线段与点迹时 VBO 峰值=%1（四份有效缓冲）").arg(layer.peakGeometryBuffers()));
+    pick();
+    const quint64 uploads = layer.pointDotUploadCount();
+    const quint64 projections = layer.pickRebuildCount();
+    store.removeTracks({early.key()});
+    layer.setPointDotTracks({0});
+    draw();
+    check(pick() == 0 && layer.pointDotUploadCount() == uploads && layer.pickRebuildCount() == projections,
+          QStringLiteral("删除首轨后保留轨迹：点迹上传 %1 -> %2，拾取重投影 %3 -> %4")
+              .arg(uploads).arg(layer.pointDotUploadCount()).arg(projections).arg(layer.pickRebuildCount()));
+    check(layer.groupBaseTime(group) == jan2026, QStringLiteral("跨年删除后剩余文件原点=%1").arg(layer.groupBaseTime(group)));
+    layer.setReplay(true, jan2026);
+    draw();
+    const bool earlyVisible = centerLit();
+    layer.setReplay(true, jan2026 + 1000);
+    draw();
+    check(!earlyVisible && centerLit(), QStringLiteral("逐秒回放：线段中点在终点前一秒不可见，到时可见"));
+
+    int index = -1;
+    layer.setTimeFilter(true, jan2026 + 1000, jan2026 + 1000);
+    const QPoint end(190, 64);
+    check(!layer.pickPointDot(mvp, eye, size, end, 0, &index), QStringLiteral("时间筛选待绘制时无过期点命中"));
+    draw();
+    check(layer.pickPointDot(mvp, eye, size, end, 0, &index) && index == 1, QStringLiteral("筛选重绘后命中原始点序号 1"));
+    layer.setTimeFilter(false, 0, 0);
+    for (int n = 0; n < 4; ++n) {
+        layer.setRadarPointMode(n % 2 ? RadarPointMode::Smooth : RadarPointMode::Associated);
+        draw();
+        check(layer.groupBaseTime(group) == jan2026 + (n % 2 ? 0 : 5000)
+                  && layer.liveGeometryBuffers() == 2 && layer.peakGeometryBuffers() == 4,
+              QStringLiteral("切换点列 %1：原点 %2，存活/峰值 VBO %3/%4")
+                  .arg(n).arg(layer.groupBaseTime(group)).arg(layer.liveGeometryBuffers()).arg(layer.peakGeometryBuffers()));
+    }
+    Track sameFile = track(late.fileName, jan2025);
+    sameFile.id = early.id;
+    for (TrackPoint &p : sameFile.points)
+        p.lat = 70;
+    store.addTracks({sameFile});
+    layer.setReplay(true, jan2026);
+    draw();
+    const bool longGroupEarly = centerLit();
+    layer.setReplay(true, jan2026 + 1000);
+    draw();
+    check(layer.groupBaseTime(group) == jan2025 && !longGroupEarly && centerLit(),
+          QStringLiteral("单个文件组跨度一年时仍区分相邻秒"));
+    store.clear();
+    draw();
+    check(pick() == -1 && !layer.pickPointDot(mvp, eye, size, end, 0, &index)
+              && layer.cachedPickTrackCount() == 0 && layer.liveGeometryBuffers() == 0,
+          QStringLiteral("清空后航迹与点拾取均为空，拾取缓存和几何 VBO 归零"));
+    const quint64 published = layer.builtVersion();
+    const quint64 builds = layer.staticRebuildCount();
+    const quint64 dotUploads = layer.pointDotUploadCount();
+    layer.setReplay(false, 0);
+    // 第一批线段已上传，故障落在点迹上传；下一帧重试则落在线段上传。
+    layer.setForceUploadFailureForTest(true, 1);
+    store.addTracks({late});
+    layer.setPointDotTracks({0});
+    draw();
+    check(layer.needsUploadRetry() && !centerLit() && layer.segmentCount() == 0
+              && layer.visibleTrackCount() == 0 && layer.pointDotCount() == 0 && pick() < 0
+              && layer.liveGeometryBuffers() == 0 && layer.builtVersion() == published
+              && layer.staticRebuildCount() == builds && layer.pointDotUploadCount() == dotUploads,
+          QStringLiteral("上传失败：无批次、像素、拾取及上传计数，已发布版本保留"));
+    draw();
+    check(!layer.needsUploadRetry() && layer.liveGeometryBuffers() == 0 && layer.builtVersion() == published,
+          QStringLiteral("连续两次失败后停止申请重绘"));
+    layer.setForceUploadFailureForTest(false);
+    layer.retryFailedUploads();
+    draw();
+    check(centerLit() && layer.segmentCount() > 0 && layer.pointDotCount() == 2 && pick() == 0
+              && layer.builtVersion() == store.version() && layer.staticRebuildCount() == builds + 1
+              && layer.pointDotUploadCount() == dotUploads + 1 && layer.liveGeometryBuffers() == 2,
+          QStringLiteral("解除注入后首帧恢复批次、像素、点迹、拾取和版本"));
+
+    const quint64 recovered = layer.builtVersion();
+    layer.setForceUploadFailureForTest(true);
+    store.addTracks({early});
+    draw();
+    check(centerLit() && pick() == 0 && layer.visibleTrackCount() == 1 && layer.pointDotCount() == 2
+              && layer.builtVersion() == recovered && layer.staticRebuildCount() == builds + 1,
+          QStringLiteral("新组上传失败时已就绪组仍可绘制、拾取且未重传"));
+    layer.setForceUploadFailureForTest(false);
+
+    // 离屏轨迹建立跨年原点；每次测试的可见线段只走 1 ms，避免插值头部经过中点。
+    const qint64 boundary = jan2025 + (1LL << 35);
+    for (int offset : {0, 1}) {
+        store.clear();
+        Track sample = track(late.fileName, boundary + offset - 1);
+        sample.points[1].t = boundary + offset;
+        store.addTracks({sameFile, sample});
+        layer.setPointDotTracks({});
+        layer.setReplay(true, sample.points.first().t);
+        draw();
+        const bool before = centerLit();
+        layer.setReplay(true, sample.points.last().t);
+        draw();
+        check(!before && centerLit(), QStringLiteral("跨年块边界 %1 → %2 ms 相邻帧像素可区分")
+                  .arg(offset - 1).arg(offset));
+    }
+    store.clear();
+    Track single = late;
+    single.points.resize(1);
+    single.points[0].lon = 0;
+    store.addTracks({single});
+    layer.setReplay(false, 0);
+    draw();
+    const bool initialDot = centerLit() && pick() == 0;
+    layer.setForceUploadFailureForTest(true, 0, Upload::Dynamic);
+    layer.setReplay(true, jan2026);
+    draw();
+    check(initialDot && !centerLit() && pick() < 0 && layer.endpoints().isEmpty() && layer.needsUploadRetry(),
+          QStringLiteral("动态上传失败：单点航迹端点像素和拾取同时消失"));
+    layer.setForceUploadFailureForTest(false, 0, Upload::Dynamic);
+    draw();
+    check(centerLit() && pick() == 0 && layer.visibleTrackCount() == 1 && !layer.needsUploadRetry(),
+          QStringLiteral("动态上传解除故障后首帧恢复端点和拾取"));
+    layer.setForceUploadFailureForTest(true, 0, Upload::Dynamic);
+    layer.setReplay(true, jan2026 + 1);
+    draw();
+    draw();
+    draw();
+    const bool paused = !layer.needsUploadRetry() && !layer.uploadWarning().isEmpty() && pick() < 0;
+    mvp.scale(1.1f);
+    draw();
+    const bool cameraRetried = layer.needsUploadRetry() && pick() < 0;
+    draw();
+    layer.setReplay(true, jan2026 + 2);
+    draw();
+    check(paused && cameraRetried && layer.needsUploadRetry() && pick() < 0,
+          QStringLiteral("动态重试耗尽后相机和回放时刻变化均重新尝试"));
+    layer.setForceUploadFailureForTest(false, 0, Upload::Dynamic);
+    draw();
+
+    store.clear();
+    store.addTracks({late});
+    layer.setForceUploadFailureForTest(true, 0, Upload::Dynamic);
+    layer.setReplay(true, jan2026 + 500);
+    draw();
+    const bool missingHead = !centerLit() && pick() < 0;
+    layer.setReplay(true, jan2026 + 1000);
+    draw();
+    check(missingHead && centerLit() && pick() == 0 && layer.endpoints().isEmpty(),
+          QStringLiteral("动态失败时插值头部不可拾取，已走完的静态线段仍可见且可拾取"));
+    layer.setForceUploadFailureForTest(false, 0, Upload::Dynamic);
+    check(gl->glGetError() == GL_NO_ERROR, QStringLiteral("跨年回放专项 GL 错误数 0"));
+    layer.cleanup();
+}
+
+// 走正式的绘图导入路径：接受文件选择并关闭成功提示，触发 errorMessage(QString())。
+static bool importTestDrawing(MainWindow *w)
+{
+    DrawingController *controller = w->findChild<DrawingController *>();
+    QTemporaryDir dir;
+    DrawingManager drawing;
+    drawing.addText(32, 119, QStringLiteral("暂停提示测试"), Qt::white, 14);
+    const QString path = dir.filePath(QStringLiteral("drawing.json"));
+    QString error;
+    if (!controller || !dir.isValid() || !drawing.saveToFile(path, &error))
+        return false;
+
+    const bool previous = QApplication::testAttribute(Qt::AA_DontUseNativeDialogs);
+    QApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
+    bool selected = false;
+    bool cleared = false;
+    const auto conn = QObject::connect(controller, &DrawingController::errorMessage, w,
+                                       [&](const QString &msg) { cleared = msg.isEmpty(); });
+    QElapsedTimer elapsed;
+    elapsed.start();
+    QTimer dialogs;
+    QObject::connect(&dialogs, &QTimer::timeout, w, [&]() {
+        QWidget *modal = QApplication::activeModalWidget();
+        if (elapsed.elapsed() > 10000) {
+            if (QDialog *dialog = qobject_cast<QDialog *>(modal))
+                dialog->reject();
+        } else if (QFileDialog *file = qobject_cast<QFileDialog *>(modal)) {
+            QLineEdit *name = file->findChild<QLineEdit *>(QStringLiteral("fileNameEdit"));
+            if (!name)
+                return;
+            name->setText(path);
+            QMetaObject::invokeMethod(file, "accept");
+            selected = true;
+        } else if (QMessageBox *message = qobject_cast<QMessageBox *>(modal)) {
+            message->accept();
+        }
+    });
+    dialogs.start(30);
+    controller->importDrawings();
+    QObject::disconnect(conn);
+    QApplication::setAttribute(Qt::AA_DontUseNativeDialogs, previous);
+    return selected && cleared && w->drawing()->count() == 1;
+}
+
 // 调试态势专项自检：RadarView.exe --debugtest <track.mat> <detPointDir> [adsb.csv]
 // 使用真实 data/ 数据验证 Phase 1/2/3 新增能力，日志写 debugtest.log
 void runDebugTest(MainWindow *w, const QString &mat, const QString &detDir, const QString &adsbCsv)
 {
-    Q_UNUSED(adsbCsv);
     struct State {
         QFile log;
         QTextStream out;
@@ -82,12 +367,153 @@ void runDebugTest(MainWindow *w, const QString &mat, const QString &detDir, cons
         };
         QTimer::singleShot(30, *poll);
     };
-    auto finish = [st]() {
+    auto finish = [st, g, check]() {
+        testTrackCacheLifetime(g, check);
         st->out << (st->failures == 0 ? "RESULT OK" : "RESULT FAILED")
                 << " (" << st->failures << " failures, " << st->clock.elapsed() << " ms)\n";
         st->out.flush();
         st->log.close();
         QCoreApplication::exit(st->failures == 0 ? 0 : 1);
+    };
+
+    // 前面的诊断用例依赖纯雷达数据；最后再导入 CSV，同时观察两组真实 VBO。
+    auto testStaticGroups = [=]() {
+        if (adsbCsv.isEmpty()) {
+            finish();
+            return;
+        }
+        const int radarCount = store->size();
+        auto imported = std::make_shared<QMetaObject::Connection>();
+        *imported = QObject::connect(w, &MainWindow::importFinished, w, [=](bool ok, const QString &msg) {
+            QObject::disconnect(*imported);
+            check(ok && store->size() > radarCount, QStringLiteral("导入对照 ADS-B 文件：%1").arg(msg));
+            if (!ok || store->size() <= radarCount) {
+                finish();
+                return;
+            }
+            afterFrames([=]() {
+                TrackLayer *layer = g->trackLayer();
+                const auto groupKey = [](const Track &t) {
+                    return trackSourceName(t.source) + QStringLiteral("::") + t.fileName;
+                };
+                const QString radar = groupKey(store->tracks().first());
+                const QString adsb = groupKey(store->tracks().at(radarCount));
+                rp->stop();
+                layer->setPointDotTracks({0, radarCount});
+                g->grabFramebuffer();
+                const quint64 dotUploads = layer->pointDotUploadCount();
+                const quint64 version = layer->builtVersion();
+                const quint64 total = layer->staticRebuildCount();
+                const quint64 radarBefore = layer->groupRebuildCount(radar);
+                const quint64 adsbBefore = layer->groupRebuildCount(adsb);
+                check(version == store->version() && radarBefore > 0 && adsbBefore > 0
+                          && layer->pointDotColor(0).isValid() && layer->pointDotColor(radarCount).isValid(),
+                      QStringLiteral("静态几何就绪 version=%1 total=%2 radar=%3 adsb=%4")
+                          .arg(version).arg(total).arg(radarBefore).arg(adsbBefore));
+
+                w->setTrackColorMode(TrackLayer::TrackColorMode::ByTrack);
+                const quint64 frame = g->frameCount();
+                g->grabFramebuffer();
+                g->grabFramebuffer();
+                check(g->frameCount() >= frame + 2 && layer->builtVersion() == version
+                          && layer->staticRebuildCount() == total && layer->pointDotUploadCount() == dotUploads,
+                      QStringLiteral("按批号分色两帧后静态重建 %1 -> %2").arg(total).arg(layer->staticRebuildCount()));
+                w->setTrackColorMode(TrackLayer::TrackColorMode::ByFile);
+                const QColor color(Qt::magenta);
+                w->applyTrackColor(0, color);
+                layer->setDotScale(TrackSource::Radar, layer->dotScale(TrackSource::Radar) + 0.5);
+                g->grabFramebuffer();
+                check(layer->trackColor(0) == color && layer->builtVersion() == store->version()
+                          && layer->pointDotColor(0) == color && layer->pointDotUploadCount() == dotUploads
+                          && layer->staticRebuildCount() == total,
+                      QStringLiteral("单文件颜色与端点大小修改后静态重建 %1 -> %2").arg(total).arg(layer->staticRebuildCount()));
+
+                layer->setGroupVisible(adsb, false);
+                g->grabFramebuffer();
+                const int hiddenCount = layer->visibleTrackCount();
+                layer->setGroupVisible(adsb, true);
+                g->grabFramebuffer();
+                check(hiddenCount == radarCount && layer->visibleTrackCount() == store->size()
+                          && layer->staticRebuildCount() == total && layer->pointDotUploadCount() == dotUploads,
+                      QStringLiteral("切换 ADS-B 显隐后端点 %1 -> %2，静态重建 %3")
+                          .arg(hiddenCount).arg(layer->visibleTrackCount()).arg(layer->staticRebuildCount()));
+
+                QHash<QString, quint64> radarGroupBefore;
+                for (const Track &track : store->tracks()) {
+                    if ((track.source == TrackSource::Radar || track.source == TrackSource::RadarRaw)
+                            && !track.pointsForMode(RadarPointMode::Smooth)
+                                    .isSharedWith(track.pointsForMode(RadarPointMode::Associated))) {
+                        const QString key = groupKey(track);
+                        radarGroupBefore.insert(key, layer->groupRebuildCount(key));
+                    }
+                }
+                const int radarGroups = radarGroupBefore.size();
+                quint64 expectedDotUploads = dotUploads;
+                RadarPointMode previousMode = layer->radarPointMode();
+                int switches = 0;
+                for (RadarPointMode mode : {RadarPointMode::Associated, RadarPointMode::Smooth}) {
+                    for (int index : {0, radarCount}) {
+                        const Track &track = store->tracks().at(index);
+                        const auto &nextPoints = track.pointsForMode(mode);
+                        if (!nextPoints.isEmpty() && !track.pointsForMode(previousMode).isSharedWith(nextPoints))
+                            ++expectedDotUploads;
+                    }
+                    w->setRadarPointMode(mode);
+                    g->grabFramebuffer();
+                    ++switches;
+                    bool radarGroupsRebuilt = radarGroups > 0;
+                    QStringList radarCounts;
+                    for (auto it = radarGroupBefore.constBegin(); it != radarGroupBefore.constEnd(); ++it) {
+                        const quint64 rebuilt = layer->groupRebuildCount(it.key());
+                        radarGroupsRebuilt = radarGroupsRebuilt && rebuilt == it.value() + switches;
+                        radarCounts.append(QStringLiteral("%1=%2").arg(it.key()).arg(rebuilt));
+                    }
+                    check(radarGroupsRebuilt
+                              && layer->groupRebuildCount(adsb) == adsbBefore
+                              && layer->pointDotUploadCount() == expectedDotUploads
+                              && layer->staticRebuildCount() == total + switches * radarGroups,
+                          QStringLiteral("切换%1后静态重建 radarGroups=%2 radar=[%3] adsb=%4 total=%5 dots=%6")
+                              .arg(radarPointModeName(mode)).arg(radarGroups).arg(radarCounts.join(QStringLiteral("、")))
+                              .arg(layer->groupRebuildCount(adsb)).arg(layer->staticRebuildCount())
+                              .arg(layer->pointDotUploadCount()));
+                    previousMode = mode;
+                }
+                check(g->glErrorCount() == 0, QStringLiteral("分组重绘 OpenGL 错误数=%1").arg(g->glErrorCount()));
+                layer->setForceUploadFailureForTest(true);
+                w->setRadarPointMode(RadarPointMode::Associated);
+                afterFrames([=]() {
+                    const int healthyCount = store->size() - radarCount;
+                    const QString warning = sb->uploadWarningText();
+                    check(!warning.isEmpty() && warning == layer->uploadWarning() && warning.contains(radar)
+                              && !layer->needsUploadRetry() && layer->visibleTrackCount() == healthyCount,
+                          QStringLiteral("雷达文件组暂停提示可见，健康 ADS-B 仍绘出 %1 条").arg(layer->visibleTrackCount()));
+                    sb->setError(QStringLiteral("绘图操作前的临时错误"));
+                    const bool imported = importTestDrawing(w);
+                    check(imported && sb->errorText().isEmpty() && !warning.isEmpty() && sb->uploadWarningText() == warning,
+                          QStringLiteral("正常导入绘图=%1，临时错误=[%2]，文件组暂停提示=[%3]")
+                              .arg(imported).arg(sb->errorText(), sb->uploadWarningText()));
+                    layer->setForceUploadFailureForTest(false);
+                    afterFrames([=]() {
+                        check(!warning.isEmpty() && sb->uploadWarningText() == warning
+                                  && layer->visibleTrackCount() == healthyCount && layer->groupRebuildCount(adsb) == adsbBefore,
+                              QStringLiteral("持续重绘时暂停提示保留，健康组端点数和重建计数稳定"));
+                        QApplication::setActiveWindow(w);
+                        QKeyEvent press(QEvent::KeyPress, Qt::Key_F5, Qt::NoModifier);
+                        QApplication::sendEvent(w, &press);
+                        QKeyEvent release(QEvent::KeyRelease, Qt::Key_F5, Qt::NoModifier);
+                        QApplication::sendEvent(w, &release);
+                        afterFrames([=]() {
+                            check(sb->uploadWarningText().isEmpty() && layer->uploadWarning().isEmpty()
+                                      && layer->visibleTrackCount() == store->size() && layer->groupRebuildCount(adsb) == adsbBefore
+                                      && g->glErrorCount() == 0,
+                                  QStringLiteral("F5 恢复故障文件组并撤下常驻提示，健康组持续绘制，GL 错误数 %1").arg(g->glErrorCount()));
+                            finish();
+                        });
+                    });
+                });
+            });
+        });
+        w->importFile(TrackSource::Adsb, adsbCsv);
     };
 
     // 1. 导入真实雷达数据 track_20251210175946.mat
@@ -638,7 +1064,9 @@ void runDebugTest(MainWindow *w, const QString &mat, const QString &detDir, cons
                                         check(!unrelated.isEmpty() && store->indexOf(unrelated) < 0
                                                   && !beforeDelete.isEmpty() && mutedKeys() == beforeDelete,
                                               QStringLiteral("隐藏期间删除非灰显航迹，原 %1 条灰显键保持一致").arg(beforeDelete.size()));
-                                        QObject::connect(w, &MainWindow::importFinished, w, [=](bool imported, const QString &) {
+                                        auto grayImport = std::make_shared<QMetaObject::Connection>();
+                                        *grayImport = QObject::connect(w, &MainWindow::importFinished, w, [=](bool imported, const QString &) {
+                                            QObject::disconnect(*grayImport);
                                             trackdiag::FalseTrackConfig applied;
                                             applied.minQuality = 0.5;
                                             QSet<QString> expectedKeys;
@@ -676,7 +1104,7 @@ void runDebugTest(MainWindow *w, const QString &mat, const QString &detDir, cons
                                             pwin->close();
                                             check(g->glErrorCount() == 0,
                                                   QStringLiteral("全程 OpenGL 错误数=%1").arg(g->glErrorCount()));
-                                            finish();
+                                            testStaticGroups();
                                         });
                                         w->importFile(TrackSource::Radar, mat, QStringLiteral("灰显回归"));
                                     });

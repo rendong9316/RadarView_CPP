@@ -10,6 +10,7 @@
 #include <QContextMenuEvent>
 #include <QMouseEvent>
 #include <QOpenGLContext>
+#include <QShortcut>
 #include <QToolTip>
 #include <QWheelEvent>
 #include <QtMath>
@@ -26,6 +27,11 @@ GlobeWidget::GlobeWidget(QWidget *parent)
     : QOpenGLWidget(parent),
       m_drawCtrl(&m_camera, this)
 {
+    QShortcut *refresh = new QShortcut(QKeySequence(Qt::Key_F5), this);
+    connect(refresh, &QShortcut::activated, this, [this]() {
+        m_trackLayer.retryFailedUploads();
+        update();
+    });
     setMouseTracking(true);
     setMinimumSize(200, 200);
     m_fpsClock.start();
@@ -734,7 +740,7 @@ void GlobeWidget::paintGL()
 
     trackFps();
     emitStatus();
-    if (m_surface.pendingCount() > 0)
+    if (m_surface.pendingCount() > 0 || m_trackLayer.needsUploadRetry())
         update();
 }
 
