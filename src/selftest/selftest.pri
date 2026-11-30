@@ -9,4 +9,5 @@ SOURCES += \
     $$PWD/selftest_gl.cpp \
     $$PWD/selftest_track.cpp \
     $$PWD/selftest_debug.cpp \
+    $$PWD/selftest_perf.cpp \
     $$PWD/selftest_state.cpp

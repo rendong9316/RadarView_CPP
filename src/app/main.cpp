@@ -49,6 +49,13 @@ int main(int argc, char *argv[])
     loadBundledFonts();
     const QStringList args = app.arguments();
 #ifdef RADARVIEW_WITH_SELFTEST
+    const int pf = args.indexOf(QStringLiteral("--perftest"));
+    if (pf >= 0 && (pf + 2 >= args.size()
+            || args.at(pf + 1).startsWith(QLatin1String("--"))
+            || args.at(pf + 2).startsWith(QLatin1String("--")))) {
+        qWarning("Usage: RadarView --perftest <track.mat> <detPointDir> [adsb.csv]");
+        return 2;
+    }
     const int pt = args.indexOf(QStringLiteral("--parsetest"));
     if (pt >= 0 && pt + 2 < args.size())
         return selftest::runParseTest(args.at(pt + 1), args.at(pt + 2));
@@ -86,7 +93,8 @@ int main(int argc, char *argv[])
 #ifdef RADARVIEW_WITH_SELFTEST
     const bool testRun = args.contains(QStringLiteral("--selftest"))
                       || args.contains(QStringLiteral("--tracktest"))
-                      || args.contains(QStringLiteral("--debugtest"));
+                      || args.contains(QStringLiteral("--debugtest"))
+                      || pf >= 0;
 #else
     const bool testRun = false;
 #endif
@@ -244,6 +252,12 @@ int main(int argc, char *argv[])
         const QString csv = (dt + 3 < args.size() && !args.at(dt + 3).startsWith(QLatin1String("--")))
                                 ? args.at(dt + 3) : QString();
         selftest::runDebugTest(&w, args.at(dt + 1), args.at(dt + 2), csv);
+    }
+    // 交互性能基线：--perftest <track.mat> <detPointDir> [adsb.csv]，写 perftest.log
+    if (pf >= 0) {
+        const QString csv = (pf + 3 < args.size() && !args.at(pf + 3).startsWith(QLatin1String("--")))
+                                ? args.at(pf + 3) : QString();
+        selftest::runPerfTest(&w, args.at(pf + 1), args.at(pf + 2), csv);
     }
 #endif
 
