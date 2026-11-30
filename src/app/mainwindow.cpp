@@ -1237,6 +1237,7 @@ void MainWindow::resetAllFilters()
         // 管理表格和工具栏会随下方的 clickResetFilters 一起刷新。
         const QSignalBlocker blocker(m_manage);
         m_manage->clearVisible();
+        m_manage->setSpatialQuery({}, false);
     }
     m_filterPanel->resetAllFilters();
     m_isoKeys.clear();                      // 地图单独显示 / 多选对比
