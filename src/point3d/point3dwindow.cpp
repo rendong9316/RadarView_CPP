@@ -18,6 +18,7 @@
 #include <QDateTime>
 #include <QDialog>
 #include <QDir>
+#include <QDoubleSpinBox>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QHBoxLayout>
@@ -27,11 +28,13 @@
 #include <QMenu>
 #include <QMenuBar>
 #include <QMessageBox>
+#include <QPointer>
 #include <QProgressBar>
 #include <QPushButton>
 #include <QSet>
 #include <QShortcut>
 #include <QSlider>
+#include <QSpinBox>
 #include <QSplitter>
 #include <QStackedWidget>
 #include <QTimer>
@@ -110,6 +113,25 @@ QString toolbarQss()
 
 } // namespace
 
+class Point3dContinuityJob : public QThread
+{
+public:
+    Point3dContinuityJob(const QVector<DetPointFrame> &input, const ContinuityConfig &cfg,
+                         QObject *parent)
+        : QThread(parent), frames(input), config(cfg) {}
+
+    QVector<DetPointFrame> frames;   // Qt 写时复制：只分离帧表和评分，检测点列保持共享
+
+protected:
+    void run() override
+    {
+        computeContinuity(frames, config, {}, [this]() { return isInterruptionRequested(); });
+    }
+
+private:
+    const ContinuityConfig config;
+};
+
 Point3dWindow::Point3dWindow(QWidget *parent) : QWidget(parent)
 {
     setAttribute(Qt::WA_DeleteOnClose);
@@ -124,6 +146,10 @@ Point3dWindow::Point3dWindow(QWidget *parent) : QWidget(parent)
 
 Point3dWindow::~Point3dWindow()
 {
+    if (m_continuityJob) {
+        m_continuityJob->requestInterruption();
+        m_continuityJob->wait();
+    }
     if (m_job) {
         m_job->requestCancel();
         m_job->wait();
@@ -693,6 +719,20 @@ void Point3dWindow::buildUi()
 
     connect(m_sideAdvanced, &Point3dAdvancedPanel::continuityConfigChanged,
             this, &Point3dWindow::recomputeContinuityNow);
+    // 面板的信号在 400ms 防抖结束后才发出；输入期间先让过时的工作退出。
+    auto cancelEditedConfig = [this]() {
+        if (!isRecomputingContinuity())
+            return;
+        const auto cfg = m_sideAdvanced->continuityConfig();
+        if (cfg.frameGap != m_continuityConfig.frameGap || cfg.rangeScale != m_continuityConfig.rangeScale
+                || cfg.dopplerScale != m_continuityConfig.dopplerScale
+                || cfg.azimuthScale != m_continuityConfig.azimuthScale)
+            cancelContinuity();
+    };
+    for (auto *spin : m_sideAdvanced->findChildren<QSpinBox *>())
+        connect(spin, QOverload<int>::of(&QSpinBox::valueChanged), this, cancelEditedConfig);
+    for (auto *spin : m_sideAdvanced->findChildren<QDoubleSpinBox *>())
+        connect(spin, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, cancelEditedConfig);
     connect(m_sideAdvanced, &Point3dAdvancedPanel::overlayParamsChanged, this, [this]() {
         reloadOverlaysFromKeys();
         updateStatus();
@@ -818,6 +858,7 @@ void Point3dWindow::loadDetectionFiles(const QStringList &paths)
 {
     if (paths.isEmpty())
         return;
+    cancelContinuity();
     if (m_job) {
         m_job->requestCancel();
         m_job->wait();
@@ -859,6 +900,8 @@ void Point3dWindow::loadDetectionFiles(const QStringList &paths)
 
 void Point3dWindow::onImportDone()
 {
+    if (sender() != m_job)
+        return;
     Point3dImportJob *job = m_job;
     m_job = nullptr;
     if (!job)
@@ -869,6 +912,7 @@ void Point3dWindow::onImportDone()
     if (job->cancelled()) {
         m_status->setText(QStringLiteral("导入已取消"));
         job->deleteLater();
+        startPendingContinuity();
         return;
     }
     if (job->dataset().frames.isEmpty()) {
@@ -880,6 +924,7 @@ void Point3dWindow::onImportDone()
             QMessageBox::warning(this, QStringLiteral("导入失败"),
                                  job->errors().join(QLatin1Char('\n')));
         job->deleteLater();
+        startPendingContinuity();
         return;
     }
 
@@ -916,6 +961,7 @@ void Point3dWindow::onImportDone()
         msg += QStringLiteral("；%1 个文件失败").arg(job->errors().size());
     m_status->setText(msg);
     job->deleteLater();
+    startPendingContinuity();
     emit dataChanged();
 }
 
@@ -933,6 +979,10 @@ void Point3dWindow::updateStatus()
 {
     if (m_job)
         return;
+    if (isRecomputingContinuity()) {
+        m_status->setText(QStringLiteral("连续性重算中…"));
+        return;
+    }
     if (m_data.frames.isEmpty())
         return;                       // 保留导入完成/失败时的提示文字
     QString text = m_canvas->statusText();
@@ -973,13 +1023,50 @@ void Point3dWindow::cancelImport()
 // 连续性参数改动后（防抖）按新参数重算当前数据，点的大小/透明度立刻跟着变
 void Point3dWindow::recomputeContinuityNow(const ContinuityConfig &cfg)
 {
+    if (m_data.frames.isEmpty() && !m_job)
+        return;
+    cancelContinuity();
+    m_continuityConfig = cfg;
+    m_continuityPending = true;
+    startPendingContinuity();
+}
+
+void Point3dWindow::cancelContinuity()
+{
+    ++m_continuityVersion;
+    m_continuityPending = false;
+    if (m_continuityJob)
+        m_continuityJob->requestInterruption();
+}
+
+void Point3dWindow::startPendingContinuity()
+{
+    if (!m_continuityPending || m_job || m_continuityJob)
+        return;
+    m_continuityPending = false;
     if (m_data.frames.isEmpty())
         return;
-    QApplication::setOverrideCursor(Qt::WaitCursor);
-    computeContinuity(m_data.frames, cfg);
-    QApplication::restoreOverrideCursor();
-    m_canvas->update();
-    m_status->setText(QStringLiteral("连续性参数已按新设置重算"));
+    auto *job = new Point3dContinuityJob(m_data.frames, m_continuityConfig, this);
+    m_continuityJob = job;
+    const quint64 version = m_continuityVersion;
+    QPointer<Point3dWindow> window(this);
+    connect(job, &QThread::finished, this, [window, job, version]() {
+        if (!window)
+            return;
+        job->wait();
+        window->m_continuityJob = nullptr;
+        const bool applied = version == window->m_continuityVersion;
+        if (applied) {
+            window->m_data.frames.swap(job->frames);
+            window->m_canvas->update();
+        }
+        job->deleteLater();
+        window->startPendingContinuity();
+        window->updateStatus();
+        if (applied)
+            emit window->continuityRecomputed();
+    }, Qt::QueuedConnection);
+    job->start();
     updateStatus();
 }
 
@@ -1040,6 +1127,9 @@ void Point3dWindow::saveSettings()
 
 void Point3dWindow::closeEvent(QCloseEvent *e)
 {
+    cancelContinuity();
+    disconnect(m_sideAdvanced, &Point3dAdvancedPanel::continuityConfigChanged,
+               this, &Point3dWindow::recomputeContinuityNow);
     if (m_job) {
         m_job->requestCancel();
         m_job->wait();

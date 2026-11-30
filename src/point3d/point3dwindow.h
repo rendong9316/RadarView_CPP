@@ -22,6 +22,7 @@ class QTimer;
 
 class Point3dAdvancedPanel;
 class Point3dCanvas;
+class Point3dContinuityJob;
 class Point3dImportJob;
 class Point3dSidePanel;
 
@@ -62,6 +63,7 @@ public:
     qint64 minTime() const { return m_data.minTime; }
     qint64 maxTime() const { return m_data.maxTime; }
     bool isLoading() const { return m_job != nullptr; }
+    bool isRecomputingContinuity() const { return m_continuityJob || m_continuityPending; }
     void cancelImport();
     void loadDetectionFiles(const QStringList &paths);
     QStringList importedFiles() const { return m_files; }
@@ -85,6 +87,7 @@ public:
     void setCurrentFrame(int index);
 
 signals:
+    void continuityRecomputed();
     void closed();
     void dataChanged();
     void trackFocusChanged(int batchNo, TrackSource source, qint64 t0, qint64 t1);
@@ -98,6 +101,8 @@ private:
     void setSidePanelPage(int page, bool show);   // 0=设置 1=高级
     void syncViewMenuChecks(Point3dViewMode mode);
     void recomputeContinuityNow(const ContinuityConfig &cfg);
+    void startPendingContinuity();
+    void cancelContinuity();
     void importDetections();
     void onImportDone();
     void exportCanvasImage();
@@ -139,6 +144,10 @@ private:
     bool m_syncing = false;
 
     Point3dDataset m_data;
+    Point3dContinuityJob *m_continuityJob = nullptr;
+    ContinuityConfig m_continuityConfig;
+    quint64 m_continuityVersion = 0;
+    bool m_continuityPending = false;
     Point3dImportJob *m_job = nullptr;
     QStringList m_pendingFiles;
     QStringList m_files;

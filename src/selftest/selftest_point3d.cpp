@@ -24,6 +24,7 @@
 #include "point3dparsers.h"
 #include "point3dcanvas.h"
 #include "point3dwindow.h"
+#include "point3dadvancedpanel.h"
 
 #include <QAction>
 #include <QApplication>
@@ -576,6 +577,60 @@ int runPointTest(const QString &input, const QString &trackFile)
     }
 
     // ---- 窗口后台导入（走真实导入线程）----
+    if (!files.isEmpty()) {
+        Point3dWindow w;
+        w.loadDetectionFiles(files.mid(0, 60));
+        QElapsedTimer wait;
+        wait.start();
+        while (w.isLoading() && wait.elapsed() < 60000)
+            QApplication::processEvents(QEventLoop::AllEvents, 10);
+        check(w.frameCount() == qMin(60, files.size()), QStringLiteral("连续性重算载入 %1 帧").arg(w.frameCount()));
+        auto *panel = w.findChild<Point3dAdvancedPanel *>();
+        ContinuityConfig cfg = panel->continuityConfig();
+        int applied = 0;
+        QObject::connect(&w, &Point3dWindow::continuityRecomputed, &w, [&applied]() { ++applied; });
+        auto busy = [&w]() {
+            for (auto *label : w.findChildren<QLabel *>())
+                if (label->text().contains(QStringLiteral("重算中…")))
+                    return true;
+            return false;
+        };
+        // 直接走防抖计时器到期时的信号，计时不含 400ms 的输入等待。
+        wait.restart();
+        panel->continuityConfigChanged(cfg);
+        const qint64 launchMs = wait.elapsed();
+        check(launchMs < 100 && w.isRecomputingContinuity() && busy(),
+              QStringLiteral("重算立即返回且状态可查询（%1 ms）").arg(launchMs));
+        QVector<DetPointFrame> expected = w.dataset()->frames;
+        for (int i = 1; i <= 3; ++i) {
+            cfg.frameGap = i;
+            cfg.rangeScale = 10.0 * i;
+            panel->continuityConfigChanged(cfg);
+        }
+        computeContinuity(expected, cfg);
+        wait.restart();
+        while (w.isRecomputingContinuity() && wait.elapsed() < 60000)
+            QApplication::processEvents(QEventLoop::AllEvents, 10);
+        bool same = !busy();
+        for (int i = 0; i < expected.size(); ++i) {
+            const auto &a = expected.at(i).continuity;
+            const auto &b = w.dataset()->frames.at(i).continuity;
+            same = same && a.size() == b.size();
+            for (int j = 0; same && j < a.size(); ++j)
+                same = qAbs(a.at(j) - b.at(j)) <= 1e-4f;
+        }
+        check(same && applied == 1,
+              QStringLiteral("连续三次调参后只回填最后一轮，所有点评分与同步结果一致（回填 %1 次）").arg(applied));
+        // 工作进行中重新导入，旧结果不得覆盖新数据；析构同样覆盖工作中的关闭。
+        panel->continuityConfigChanged(cfg);
+        w.loadDetectionFiles(files.mid(0, 1));
+        wait.restart();
+        while ((w.isLoading() || w.isRecomputingContinuity()) && wait.elapsed() < 60000)
+            QApplication::processEvents(QEventLoop::AllEvents, 10);
+        check(w.frameCount() == 1 && applied == 1, QStringLiteral("换数据时丢弃旧连续性结果"));
+        panel->continuityConfigChanged(cfg);
+    }
+
     if (files.size() >= 1) {
         Point3dWindow *w = new Point3dWindow(nullptr);
         w->show();
