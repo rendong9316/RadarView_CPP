@@ -208,6 +208,8 @@ MainWindow::MainWindow(QWidget *parent)
             m_globe, &GlobeWidget::setGateAutopsyOverlay);
     connect(m_diagPanel, &DiagnosticsPanel::fragmentOverlayChanged,
             m_globe, &GlobeWidget::setFragmentBridgeOverlay);
+    connect(m_diagPanel, &DiagnosticsPanel::diagnosticsSelectionCleared,
+            m_globe, &GlobeWidget::clearDiagnosticsOverlay);
     connect(m_diagPanel, &DiagnosticsPanel::orphanClusterSelected, this,
             [this](const trackdiag::OrphanDetCluster &cl) {
                 m_globe->setOrphanClusterOverlay(cl, activeDiagDetDataset(), true);
@@ -372,7 +374,7 @@ MainWindow::MainWindow(QWidget *parent)
             [this](const trackdiag::TrackDiagBundle &bundle) {
                 m_diagBundle.merge(bundle);
                 if (m_diagPanel)
-                    m_diagPanel->setDiagBundle(&m_diagBundle);
+                    m_diagPanel->diagBundleMerged(bundle);
             });
     connect(m_radarSites, &RadarSiteStore::changed, this, [this]() {
         if (m_radarPpiAction) {
@@ -382,7 +384,7 @@ MainWindow::MainWindow(QWidget *parent)
         if (!m_radarSites->activeSite())
             m_statusBar->setRadarPolarText(QString(), QString(), false);
         if (m_diagPanel)
-            m_diagPanel->refreshAll();
+            m_diagPanel->invalidate();
         m_globe->update();
     });
 
@@ -422,16 +424,15 @@ MainWindow::MainWindow(QWidget *parent)
     connect(m_manage, &ManageState::storeChanged, this, [this]() {
         refreshSources();
         m_filterPanel->setDataRange(m_store.minTime(), m_store.maxTime());
-        if (m_store.size() == 0) {
+        if (m_store.size() == 0)
             m_diagBundle.clear();
-            m_globe->clearDiagnosticsOverlay();
-            m_globe->trackLayer()->setMutedTracks(QSet<int>());
-        }
+        // 波门和桥接引用旧索引；地图灰显由诊断面板按航迹键重新映射。
+        m_globe->clearDiagnosticsOverlay();
         applyDisplay();
         if (m_analysisWin)
             m_analysisWin->refreshTracks();
         if (m_diagPanel)
-            m_diagPanel->refreshAll();
+            m_diagPanel->tracksChanged();
     });
     connect(m_manage, &ManageState::displayChanged, this, &MainWindow::applyDisplay);
     connect(m_managePanel, &ManagePanel::viewPointsRequested, this, [this](const QString &key) {
@@ -604,7 +605,7 @@ void MainWindow::loadPersisted()
     refreshSources();
     applyDisplay();
     if (m_diagPanel)
-        m_diagPanel->refreshAll();
+        m_diagPanel->tracksChanged();
     centerGlobeOnTracks(m_globe, m_store);
     // 上次退出时的视角优先于「自动定位到数据中心」
     restoreUiState();
@@ -778,7 +779,7 @@ void MainWindow::onTracksImported(int beforeCount, bool firstData)
     if (m_analysisWin)
         m_analysisWin->refreshTracks();
     if (m_diagPanel)
-        m_diagPanel->refreshAll();
+        m_diagPanel->tracksChanged();
     m_globe->update();
 }
 
@@ -806,14 +807,8 @@ void MainWindow::syncDiagDetDataset()
             break;
         }
     }
-    if (best) {
-        m_diagDetWin = best;
-        m_diagPanel->setDetDataset(best->dataset());
-    } else if (!m_diagDetWin.isNull()) {
-        // 之前绑定的点迹窗口已清空或关闭，清理指针防止悬垂引用
-        m_diagDetWin = nullptr;
-        m_diagPanel->setDetDataset(nullptr);
-    }
+    m_diagDetWin = best;
+    m_diagPanel->setDetDataset(best ? best->dataset() : nullptr, best ? best->datasetRevision() : 0);
 }
 
 void MainWindow::loadDetPointsForDiagnostics()
@@ -1243,7 +1238,7 @@ void MainWindow::resetAllFilters()
     }
     m_isoKeys.clear();                      // 地图单独显示 / 多选对比
     m_globe->clearFocusPoint();
-    m_globe->trackLayer()->setMutedTracks(QSet<int>());
+    m_diagPanel->disableSandboxMute();
     m_globe->clearDiagnosticsOverlay();
     m_manage->clearVisible();               // 管理系统可见集合（单独显示）
     m_manage->clearHighlights();
@@ -1875,6 +1870,8 @@ void MainWindow::activatePanel(PanelId id)
     if (m_panel >= 0 && !m_sidePanel->isHidden())
         m_panelWidth[m_panel] = m_splitter->sizes().value(0);
     m_panel = i;
+    if (id == PanelId::Diagnostics)
+        syncDiagDetDataset();
     m_sidePanel->showPanel(i, appshell::panelTitle(id));
     m_sidePanel->show();
     const int defW = id == PanelId::Diagnostics ? 380 : appshell::kSidebarDefault;
@@ -1886,10 +1883,6 @@ void MainWindow::activatePanel(PanelId id)
     m_activityBar->highlight(i);
     if (id == PanelId::Manage)
         m_managePanel->refresh();
-    else if (id == PanelId::Diagnostics && m_diagPanel) {
-        syncDiagDetDataset();
-        m_diagPanel->refreshAll();
-    }
     scheduleSaveUiState();
 }
 

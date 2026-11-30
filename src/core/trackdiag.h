@@ -185,6 +185,8 @@ struct FalseTrackItem {
 QVector<FalseTrackItem> evaluateFalseTracks(const TrackStore &store,
                                             const TrackDiagBundle &bundle,
                                             const FalseTrackConfig &cfg);
+// 地图灰显只需当前航迹的沙盒门限判定。
+bool isSandboxMuted(const Track &track, const TrackDiagBundle &bundle, const FalseTrackConfig &cfg);
 
 // ---------------------------------------------------------------------------
 //  2. 消失/断航溯源引擎

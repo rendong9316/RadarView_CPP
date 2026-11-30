@@ -287,6 +287,7 @@ int TrackStore::addTracks(QVector<Track> tracks)
         const QString k = t.key();
         auto it = m_index.find(k);
         if (it == m_index.end()) {
+            t.storeRevision = m_version + 1;
             m_index.insert(k, m_tracks.size());
             m_tracks.append(std::move(t));
             ++added;
@@ -294,6 +295,7 @@ int TrackStore::addTracks(QVector<Track> tracks)
         }
         // 同 key：只合并新时间点，空的元数据字段用新数据补齐
         Track &dst = m_tracks[it.value()];
+        dst.storeRevision = m_version + 1;
         QSet<qint64> seen;
         seen.reserve(dst.points.size());
         for (const TrackPoint &p : qAsConst(dst.points))

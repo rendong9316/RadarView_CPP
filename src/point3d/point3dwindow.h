@@ -63,6 +63,7 @@ public:
 
     Point3dCanvas *canvas() const { return m_canvas; }
     const Point3dDataset *dataset() const { return &m_data; }
+    quint64 datasetRevision() const { return m_datasetRevision; }
     qint64 minTime() const { return m_data.minTime; }
     qint64 maxTime() const { return m_data.maxTime; }
     bool isLoading() const { return m_job != nullptr; }
@@ -157,6 +158,7 @@ private:
     bool m_applyingMasterTime = false;
 
     Point3dDataset m_data;
+    quint64 m_datasetRevision = 0;
     Point3dImportJob *m_job = nullptr;
     QStringList m_pendingFiles;
     QStringList m_files;

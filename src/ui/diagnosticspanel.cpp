@@ -302,8 +302,9 @@ DiagnosticsPanel::DiagnosticsPanel(const TrackStore *store, const RadarSiteStore
     , m_sites(sites)
 {
     setObjectName(QStringLiteral("diagnosticsPanel"));
+    m_refreshTimer.setSingleShot(true);
+    connect(&m_refreshTimer, &QTimer::timeout, this, &DiagnosticsPanel::refreshIfVisible);
     buildUi();
-    refreshAll();
 }
 
 DiagnosticsPanel::~DiagnosticsPanel() = default;
@@ -316,13 +317,46 @@ const trackdiag::TrackDiagBundle &DiagnosticsPanel::effectiveBundle() const
 void DiagnosticsPanel::setDiagBundle(const trackdiag::TrackDiagBundle *bundle)
 {
     m_bundle = bundle;
-    refreshAll();
+    m_muteByKey.clear();
+    tracksChanged();
 }
 
-void DiagnosticsPanel::setDetDataset(const Point3dDataset *detData)
+void DiagnosticsPanel::diagBundleMerged(const trackdiag::TrackDiagBundle &changes)
 {
+    // findMeta 还会按批号回退匹配，其他数据源中的同批航迹也需重新判定。
+    if (m_muteByKey.isEmpty()) {
+        invalidate();
+        return;
+    }
+    QSet<int> batches;
+    for (const auto &meta : changes.metas)
+        batches.insert(meta.batchNo);
+    for (const Track &tr : m_store->tracks()) {
+        if (batches.contains(point3dBatchNo(tr)) || changes.metas.contains(tr.key()))
+            m_muteByKey.remove(tr.key());
+    }
+    invalidate();
+}
+
+void DiagnosticsPanel::tracksChanged()
+{
+    emitCurrentMutedTracks();
+    invalidate();
+}
+
+void DiagnosticsPanel::setDetDataset(const Point3dDataset *detData, quint64 revision)
+{
+    if (m_detData == detData && m_detRevision == revision)
+        return;
     m_detData = detData;
-    refreshAll();
+    m_detRevision = revision;
+    clearDisappearSelection();
+    invalidate();
+}
+
+void DiagnosticsPanel::disableSandboxMute()
+{
+    m_chkMuteFiltered->setChecked(false);
 }
 
 // ---------------------------------------------------------------------------
@@ -504,8 +538,7 @@ QWidget *DiagnosticsPanel::buildFalseTrackTab()
     auto onSandboxChanged = [this]() {
         if (m_updatingSandbox)
             return;
-        syncConfigFromSandbox();
-        recomputeFalseTracks();
+        invalidateSandbox();
     };
     connect(m_spinMinQuality, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [onSandboxChanged](double) { onSandboxChanged(); });
     connect(m_spinMinAsscPct, QOverload<int>::of(&QSpinBox::valueChanged), this, [onSandboxChanged](int) { onSandboxChanged(); });
@@ -522,8 +555,7 @@ QWidget *DiagnosticsPanel::buildFalseTrackTab()
         m_spinMaxSuccLoss->setValue(def.maxSuccLoss);
         m_spinMinSnr->setValue(def.minMeanSnrDb);
         m_updatingSandbox = false;
-        syncConfigFromSandbox();
-        recomputeFalseTracks();
+        invalidateSandbox();
     });
 
     // ---- 2. 疑点航迹列表 ----
@@ -688,7 +720,7 @@ QWidget *DiagnosticsPanel::buildDisappearTab()
     lay->addWidget(topBox);
 
     connect(loadDetBtn, &QPushButton::clicked, this, &DiagnosticsPanel::loadDetPointsRequested);
-    connect(rescanBtn, &QPushButton::clicked, this, &DiagnosticsPanel::refreshAll);
+    connect(rescanBtn, &QPushButton::clicked, this, &DiagnosticsPanel::invalidate);
 
     // ---- 分段按钮切换 3 个子视图 ----
     QWidget *segBar = new QWidget(page);
@@ -995,12 +1027,52 @@ QWidget *DiagnosticsPanel::buildOrphanFunnelSubView()
 //  数据刷新与 Tab 1「虚假航迹」逻辑
 // ---------------------------------------------------------------------------
 
-void DiagnosticsPanel::refreshAll()
+void DiagnosticsPanel::invalidate()
+{
+    m_dirty = Dirty::All;
+    scheduleRefresh();
+}
+
+void DiagnosticsPanel::invalidateSandbox()
 {
     syncConfigFromSandbox();
+    m_muteByKey.clear();
+    if (!isVisible())
+        emitCurrentMutedTracks();
+    if (m_dirty == Dirty::None)
+        m_dirty = Dirty::Sandbox;
+    scheduleRefresh();
+}
+
+void DiagnosticsPanel::showEvent(QShowEvent *event)
+{
+    QWidget::showEvent(event);
+    scheduleRefresh();
+}
+
+void DiagnosticsPanel::scheduleRefresh()
+{
+    if (m_dirty != Dirty::None && isVisible() && !m_refreshTimer.isActive())
+        m_refreshTimer.start(0);
+}
+
+void DiagnosticsPanel::refreshIfVisible()
+{
+    if (m_dirty == Dirty::None)
+        return;
+    if (!isVisible()) {
+        if (m_muteByKey.isEmpty())
+            emitCurrentMutedTracks();
+        return;
+    }
+    const Dirty dirty = m_dirty;
+    m_dirty = Dirty::None;
+    ++m_refreshCount;
     recomputeFalseTracks();
-    updateDetStatusUi();
-    recomputeDisappearViews();
+    if (dirty == Dirty::All) {
+        updateDetStatusUi();
+        recomputeDisappearViews();
+    }
 }
 
 void DiagnosticsPanel::syncConfigFromSandbox()
@@ -1016,6 +1088,7 @@ void DiagnosticsPanel::syncConfigFromSandbox()
 
 void DiagnosticsPanel::recomputeFalseTracks()
 {
+    m_sandboxApplied = true;
     QString prevKey;
     if (m_selectedFalseRow >= 0 && m_selectedFalseRow < m_falseItems.size())
         prevKey = m_falseItems.at(m_selectedFalseRow).trackKey;
@@ -1025,7 +1098,10 @@ void DiagnosticsPanel::recomputeFalseTracks()
         m_falseItems = trackdiag::evaluateFalseTracks(*m_store, effectiveBundle(), m_falseCfg);
 
     int filteredCnt = 0;
+    m_muteByKey.clear();
     for (const trackdiag::FalseTrackItem &it : qAsConst(m_falseItems)) {
+        if (m_chkMuteFiltered->isChecked())
+            m_muteByKey.insert(it.trackKey, {m_store->tracks().at(it.trackIndex).storeRevision, it.filteredOut});
         if (it.filteredOut)
             ++filteredCnt;
     }
@@ -1103,12 +1179,28 @@ void DiagnosticsPanel::recomputeFalseTracks()
 
 void DiagnosticsPanel::emitCurrentMutedTracks()
 {
+    // 首次使用沙盒之前，导入数据不应自行启用地图灰显。
+    if (!m_sandboxApplied)
+        return;
     QSet<int> muted;
-    if (m_chkMuteFiltered && m_chkMuteFiltered->isChecked()) {
-        for (const trackdiag::FalseTrackItem &it : qAsConst(m_falseItems)) {
-            if (it.filteredOut && it.trackIndex >= 0)
-                muted.insert(it.trackIndex);
+    if (m_store && m_chkMuteFiltered->isChecked()) {
+        QHash<QString, MuteDecision> current;
+        current.reserve(m_store->size());
+        for (int i = 0; i < m_store->size(); ++i) {
+            const Track &tr = m_store->tracks().at(i);
+            if (m_falseCfg.filterOnlyRadar && tr.source == TrackSource::Adsb)
+                continue;
+            const QString key = tr.key();
+            auto cached = m_muteByKey.constFind(key);
+            const bool filtered = cached != m_muteByKey.constEnd() && cached->trackRevision == tr.storeRevision
+                ? cached->muted : trackdiag::isSandboxMuted(tr, effectiveBundle(), m_falseCfg);
+            current.insert(key, {tr.storeRevision, filtered});
+            if (filtered)
+                muted.insert(i);
         }
+        m_muteByKey.swap(current);
+    } else {
+        m_muteByKey.clear();
     }
     emit mutedTracksChanged(muted);
 }
@@ -1401,17 +1493,25 @@ void DiagnosticsPanel::updateDetStatusUi()
                                   .arg(fmtClockShort(t0), fmtClockShort(t1)));
 }
 
+void DiagnosticsPanel::clearDisappearSelection()
+{
+    if (m_selectedBrokenRow < 0 && m_selectedFragmentRow < 0 && m_selectedOrphanRow < 0)
+        return;
+    m_selectedBrokenRow = -1;
+    m_selectedFragmentRow = -1;
+    m_selectedOrphanRow = -1;
+    m_lastAutopsy = trackdiag::GateAutopsyResult();
+    emit diagnosticsSelectionCleared();
+}
+
 void DiagnosticsPanel::recomputeDisappearViews()
 {
+    clearDisappearSelection();
     const RadarSite *activeSite = m_sites ? m_sites->activeSite() : nullptr;
 
     m_brokenItems.clear();
     m_fragmentPairs.clear();
     m_orphanClusters.clear();
-    m_lastAutopsy = trackdiag::GateAutopsyResult();
-    m_selectedBrokenRow = -1;
-    m_selectedFragmentRow = -1;
-    m_selectedOrphanRow = -1;
 
     if (m_store && m_store->size() > 0) {
         m_brokenItems = trackdiag::findBrokenTracks(*m_store, effectiveBundle(), activeSite);
@@ -2022,8 +2122,7 @@ void DiagnosticsPanel::setSandboxMinQuality(double q)
         return;
     const double clamped = qBound(m_spinMinQuality->minimum(), q, m_spinMinQuality->maximum());
     if (std::fabs(m_spinMinQuality->value() - clamped) < 1e-6) {
-        syncConfigFromSandbox();
-        recomputeFalseTracks();
+        invalidateSandbox();
         return;
     }
     m_spinMinQuality->setValue(clamped);

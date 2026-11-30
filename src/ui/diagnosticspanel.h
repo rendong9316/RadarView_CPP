@@ -2,6 +2,7 @@
 #define DIAGNOSTICSPANEL_H
 
 #include <QSet>
+#include <QTimer>
 #include <QVector>
 #include <QWidget>
 
@@ -37,15 +38,21 @@ public:
     ~DiagnosticsPanel() override;
 
     void setDiagBundle(const trackdiag::TrackDiagBundle *bundle);
-    void setDetDataset(const Point3dDataset *detData);
-    void refreshAll();
+    void diagBundleMerged(const trackdiag::TrackDiagBundle &changes);
+    void setDetDataset(const Point3dDataset *detData, quint64 revision);
+    void tracksChanged();
+    void disableSandboxMute();
+    void invalidate();
 
     // ---- 供自检的查询与操作接口 ----
+    int refreshCount() const { return m_refreshCount; }
+    int detFrameCount() const { return m_detData ? m_detData->frames.size() : 0; }
     int falseTrackCount() const;
     int filteredFalseCount() const;
     int brokenTrackCount() const;
     int fragmentPairCount() const;
     int orphanClusterCount() const;
+    const QVector<trackdiag::OrphanDetCluster> &orphanClusters() const { return m_orphanClusters; }
     int funnelFrameCount() const;
 
     void selectFalseRow(int row);
@@ -68,12 +75,19 @@ signals:
     void gateAutopsyOverlayChanged(const trackdiag::GateAutopsyResult &res, bool visible);
     void fragmentOverlayChanged(int idxA, int idxB, bool visible);
     void orphanClusterSelected(const trackdiag::OrphanDetCluster &cluster);
+    void diagnosticsSelectionCleared();
     void focusPoint3dRegionRequested(double rMin, double rMax, double vMin, double vMax,
                                      double azMin, double azMax, int frameStart, int frameEnd);
     void loadDetPointsRequested();
     void replaySeekRequested(qint64 timeMs);
 
+protected:
+    void showEvent(QShowEvent *event) override;
+
 private:
+    void invalidateSandbox();
+    void scheduleRefresh();
+    void refreshIfVisible();
     void buildUi();
     QWidget *buildFalseTrackTab();
     QWidget *buildDisappearTab();
@@ -90,6 +104,7 @@ private:
 
     void updateDetStatusUi();
     void recomputeDisappearViews();
+    void clearDisappearSelection();
     void rebuildBrokenTable();
     void rebuildFragmentTable();
     void rebuildOrphanTable();
@@ -103,13 +118,24 @@ private:
     const RadarSiteStore *m_sites = nullptr;
     const trackdiag::TrackDiagBundle *m_bundle = nullptr;
     const Point3dDataset *m_detData = nullptr;
+    quint64 m_detRevision = 0;
     trackdiag::TrackDiagBundle m_emptyBundle;
+    enum class Dirty { None, Sandbox, All };
+    Dirty m_dirty = Dirty::All;
+    QTimer m_refreshTimer;
+    int m_refreshCount = 0;
 
     // 顶层双页
     QTabWidget *m_tabs = nullptr;
 
     // ---- Tab 1：虚假航迹 ----
     trackdiag::FalseTrackConfig m_falseCfg;
+    struct MuteDecision {
+        quint64 trackRevision;
+        bool muted;
+    };
+    QHash<QString, MuteDecision> m_muteByKey;
+    bool m_sandboxApplied = false;
     QVector<trackdiag::FalseTrackItem> m_falseItems;
     int m_selectedFalseRow = -1;
     bool m_updatingSandbox = false;
