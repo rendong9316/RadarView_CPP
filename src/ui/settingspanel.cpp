@@ -3,10 +3,12 @@
 #include "globewidget.h"
 #include "lucide.h"
 #include "managepanel.h"
+#include "replaycontroller.h"
 #include "theme.h"
 #include "trackdb.h"
 #include "uiwidgets.h"
 
+#include <QButtonGroup>
 #include <QColor>
 #include <QEvent>
 #include <QGridLayout>
@@ -18,6 +20,7 @@
 #include <QMouseEvent>
 #include <QPushButton>
 #include <QScrollArea>
+#include <QSignalBlocker>
 #include <QSlider>
 #include <QVBoxLayout>
 #include <cmath>
@@ -121,7 +124,7 @@ SettingsPanel::SettingsPanel(const Host &host, QWidget *parent) : QWidget(parent
     // ---- 线宽调节（0.5–8，默认 3）----
     QVBoxLayout *g = addGroup(main, int(LucideIcon::GripHorizontal), QStringLiteral("线宽调节"),
                               QStringLiteral("设置航迹线的像素宽度，范围 0.5-8 px。拖动滑块即时生效。"));
-    m_lineWidth = addSlider(g, QStringLiteral("线宽"), themeColor("text-primary"), 0.5, 8.0, 0.5,
+    m_lineWidth = addSlider(g, QStringLiteral("线宽"), QColor(), 0.5, 8.0, 0.5,
               s.value(QStringLiteral("display.line_width"), 3.0).toDouble(), QStringLiteral("px"),
               [this, layer](double v) {
                   app::setValue(QStringLiteral("display.line_width"), v);
@@ -137,7 +140,7 @@ SettingsPanel::SettingsPanel(const Host &host, QWidget *parent) : QWidget(parent
                  QStringLiteral("设置各数据源终点圆球的缩放比例，范围 0.2-3.0 倍。"));
     for (TrackSource src : kSources) {
         const QString key = QStringLiteral("display.dot_scale.%1").arg(trackSourceKey(src));
-        addSlider(g, srcLabel(src), trackSourceColor(src), 0.2, 3.0, 0.1, s.value(key, 1.0).toDouble(), QString(),
+        QSlider *sl = addSlider(g, srcLabel(src), trackSourceColor(src), 0.2, 3.0, 0.1, s.value(key, 1.0).toDouble(), QString(),
                   [this, layer, key, src](double v) {
                       app::setValue(key, v);
                       if (layer)
@@ -145,12 +148,17 @@ SettingsPanel::SettingsPanel(const Host &host, QWidget *parent) : QWidget(parent
                       if (m_host.globe)
                           m_host.globe->update();
                   });
+        if (src == TrackSource::RadarRaw && sl) {
+            m_rawDotRow = sl->parentWidget();
+            if (m_rawDotRow)
+                m_rawDotRow->setObjectName(QStringLiteral("rawDotScaleRow"));
+        }
     }
 
     // ---- 点迹圆球大小（0.2–5.0，基准 7px）----
     g = addGroup(main, int(LucideIcon::Dot), QStringLiteral("点迹显示"),
                  QStringLiteral("右键航迹「显示所有对应点迹」时每个采样点圆球的大小，范围 0.2-5.0 倍。"));
-    m_pointScale = addSlider(g, QStringLiteral("圆球大小"), themeColor("accent-primary"), 0.2, 5.0, 0.1,
+    m_pointScale = addSlider(g, QStringLiteral("圆球大小"), QColor(), 0.2, 5.0, 0.1,
               s.value(QStringLiteral("display.track_point_dot_scale"), 1.0).toDouble(), QString(),
               [this, layer](double v) {
                   app::setValue(QStringLiteral("display.track_point_dot_scale"), v);
@@ -165,7 +173,7 @@ SettingsPanel::SettingsPanel(const Host &host, QWidget *parent) : QWidget(parent
     g = addGroup(main, int(LucideIcon::Circle), QStringLiteral("套索顶点"),
                  QStringLiteral("空间套索边界上每个顶点小圆球的半径，范围 1-16 px。默认 3 px；"
                                 "调到 6 px 以上时圆球里会显示顶点序号。"));
-    addSlider(g, QStringLiteral("圆球半径"), themeColor("accent-primary"), 1.0, 16.0, 0.5,
+    addSlider(g, QStringLiteral("圆球半径"), QColor(), 1.0, 16.0, 0.5,
               s.value(QStringLiteral("display.lasso_vertex_px"), 3.0).toDouble(), QStringLiteral("px"),
               [this](double v) {
                   app::setValue(QStringLiteral("display.lasso_vertex_px"), v);
@@ -176,7 +184,7 @@ SettingsPanel::SettingsPanel(const Host &host, QWidget *parent) : QWidget(parent
     // ---- 旗标大小（0.5–3.0，默认 1.2）----
     g = addGroup(main, int(LucideIcon::Flag), QStringLiteral("旗标大小"),
                  QStringLiteral("设置旗标图标和文字标签的整体缩放比例，范围 0.5-3.0 倍。"));
-    addSlider(g, QStringLiteral("图标&文字"), themeColor("accent-primary"), 0.5, 3.0, 0.1,
+    addSlider(g, QStringLiteral("图标&文字"), QColor(), 0.5, 3.0, 0.1,
               s.value(QStringLiteral("display.flag_scale"), 1.2).toDouble(), QString(),
               [this](double v) {
                   app::setValue(QStringLiteral("display.flag_scale"), v);
@@ -187,13 +195,81 @@ SettingsPanel::SettingsPanel(const Host &host, QWidget *parent) : QWidget(parent
     // ---- 字号大小（10–20 px，全局界面缩放）----
     g = addGroup(main, int(LucideIcon::Type), QStringLiteral("字号大小"),
                  QStringLiteral("设置应用界面文字的基础字号，范围 10-50 px。侧栏、菜单栏、状态栏、地图标签等所有文本及其容器同步缩放。"));
-    m_font = addSlider(g, QStringLiteral("应用字号"), themeColor("text-primary"), ui::kFontMinPx, ui::kFontMaxPx, 1,
+    m_font = addSlider(g, QStringLiteral("应用字号"), QColor(), ui::kFontMinPx, ui::kFontMaxPx, 1,
                        UiScale::instance()->basePx(), QStringLiteral("px"),
                        [this](double v) {
                            UiScale::instance()->setBasePx(int(v));
                            app::setValue(QStringLiteral("display.font_size"), int(v));
                            emit fontValueChanged(int(v));
                        });
+
+    // ---- 调试与回放（尾迹时长 + 航迹着色模式）----
+    g = addGroup(main, int(LucideIcon::Clock), QStringLiteral("调试与回放"),
+                 QStringLiteral("回放尾迹时长（0 表示保留全量历史）与航迹着色模式（默认按数据源文件配色，调试交叉航迹时可切为按批号分色）。"));
+    {
+        QWidget *row = new QWidget(g->parentWidget());
+        ui::bindSize(row, ui::SizeKind::MinHeight, 26);
+        QHBoxLayout *rl = new QHBoxLayout(row);
+        rl->setContentsMargins(0, 0, 0, 0);
+        ui::bindSpacing(rl, 8);
+        QLabel *lab = new QLabel(QStringLiteral("尾迹时长"), row);
+        lab->setObjectName(QStringLiteral("rowLabel"));
+        m_trailSlider = new QSlider(Qt::Horizontal, row);
+        m_trailSlider->setRange(0, 600);
+        m_trailSlider->setSingleStep(10);
+        m_trailSlider->setPageStep(30);
+        const int initTrail = qBound(0, int(std::lround(s.value(QStringLiteral("replay.trail_seconds"), 0.0).toDouble())), 600);
+        m_trailSlider->setValue(initTrail);
+        m_trailVal = new QLabel(row);
+        m_trailVal->setObjectName(QStringLiteral("rowValue"));
+        ui::bindSize(m_trailVal, ui::SizeKind::MinWidth, 42);
+        m_trailVal->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+        auto fmtTrail = [](int sec) { return sec <= 0 ? QStringLiteral("全量") : QStringLiteral("%1s").arg(sec); };
+        m_trailVal->setText(fmtTrail(initTrail));
+        rl->addWidget(lab);
+        rl->addWidget(m_trailSlider, 1);
+        rl->addWidget(m_trailVal);
+        g->addWidget(row);
+        connect(m_trailSlider, &QSlider::valueChanged, this, [this, fmtTrail](int v) {
+            m_trailVal->setText(fmtTrail(v));
+            if (m_host.replay)
+                m_host.replay->setTrailSeconds(double(v));
+            emit trailSecondsChanged(double(v));
+        });
+    }
+    {
+        QWidget *row = new QWidget(g->parentWidget());
+        ui::bindSize(row, ui::SizeKind::MinHeight, 28);
+        QHBoxLayout *rl = new QHBoxLayout(row);
+        rl->setContentsMargins(0, 0, 0, 0);
+        ui::bindSpacing(rl, 8);
+        QLabel *lab = new QLabel(QStringLiteral("着色模式"), row);
+        lab->setObjectName(QStringLiteral("rowLabel"));
+        QWidget *seg = new QWidget(row);
+        seg->setProperty("segmented", true);
+        seg->setAttribute(Qt::WA_StyledBackground);
+        QHBoxLayout *sl = new QHBoxLayout(seg);
+        ui::bindMargins(sl, 2, 2, 2, 2);
+        ui::bindSpacing(sl, 2);
+        QButtonGroup *grp = new QButtonGroup(seg);
+        grp->setExclusive(true);
+        const int initMode = s.value(QStringLiteral("display.color_mode"), 0).toInt() == 1 ? 1 : 0;
+        const char *const labels[2] = { "按数据源", "按批号" };
+        for (int i = 0; i < 2; ++i) {
+            QPushButton *b = new QPushButton(QString::fromUtf8(labels[i]), seg);
+            b->setObjectName(QStringLiteral("colorModeBtn_%1").arg(i));
+            b->setCheckable(true);
+            b->setChecked(i == initMode);
+            b->setCursor(Qt::PointingHandCursor);
+            grp->addButton(b, i);
+            sl->addWidget(b);
+            m_colorModeBtns[i] = b;
+            connect(b, &QPushButton::clicked, this, [this, i]() { emit colorModeChanged(i); });
+        }
+        rl->addWidget(lab);
+        rl->addWidget(seg, 1);
+        g->addWidget(row);
+    }
 
     // ---- 工具 ----
     g = addGroup(main, int(LucideIcon::Wrench), QStringLiteral("工具"),
@@ -227,24 +303,25 @@ SettingsPanel::SettingsPanel(const Host &host, QWidget *parent) : QWidget(parent
     g->addWidget(grid);
     main->addStretch(1);
 
-    setThemedStyle(this, QStringLiteral(
+    setThemedStyle(this, ui::segmentedQss() + QStringLiteral(
         "#settingsPanel, #settingsScroll, #settingsContent { background: transparent; }"
         "QLabel { background: transparent; }"
-        "#groupHeader { color: var(--text-secondary); font-family: %1; font-size: 11px; font-weight: 600; }"
-        "#groupHeader:hover { color: var(--text-primary); }"
+        "#groupHeader { color: var(--text-primary); font-family: %1; font-size: 12px; font-weight: 600; }"
+        "#groupHeader:hover { color: var(--accent-primary); }"
         "#groupChevron, #groupIcon { color: var(--text-tertiary); font-size: 11px; }"
         "#settingsGroup { border-bottom: 1px solid var(--border-secondary); }"
-        "#rowLabel { font-family: %1; font-size: 11px; min-width: 56px; }"
-        "#rowValue { color: var(--text-tertiary); font-family: %2; font-size: 10px; }"
-        "#resetBtn { border: 1px solid transparent; border-radius: 2px; background: transparent; }"
+        "#rowLabel { color: var(--text-secondary); font-family: %1; font-size: 11px; min-width: 56px; }"
+        "#rowValue { color: var(--text-tertiary); font-family: %2; font-size: 11px; }"
+        "#resetBtn { border: 1px solid transparent; border-radius: 4px; background: transparent; }"
         "#resetBtn:hover { border-color: var(--accent-primary); }"
         "QSlider::groove:horizontal { height: 4px; background: var(--bg-tertiary); border-radius: 2px; }"
+        "QSlider::sub-page:horizontal { background: var(--accent-primary); border-radius: 2px; }"
         "QSlider::handle:horizontal { width: 12px; height: 12px; margin: -4px 0px; border-radius: 6px;"
         " background: var(--accent-primary); }"
-        "#actionBtn, #actionDanger { padding: 4px 10px; background: var(--button-bg); color: var(--button-fg);"
-        " border: 1px solid transparent; border-radius: 2px; font-family: %1; font-size: 11px; }"
-        "#actionBtn:hover { background: var(--button-hover); }"
-        "#actionDanger { color: var(--error); background: transparent; }"
+        "#actionBtn, #actionDanger { padding: 5px 10px; background: var(--button-bg); color: var(--button-fg);"
+        " border: 1px solid var(--border-primary); border-radius: 4px; font-family: %1; font-size: 11px; }"
+        "#actionBtn:hover { background: var(--button-hover); color: var(--text-primary); }"
+        "#actionDanger { color: var(--error); background: transparent; border-color: var(--error); }"
         "#actionDanger:hover { background: var(--error-bg); }")
         .arg(ui::uiFamilies(), ui::monoFamilies()));
     refresh();
@@ -307,7 +384,9 @@ QSlider *SettingsPanel::addSlider(QVBoxLayout *body, const QString &label, const
     ui::bindSpacing(rl, 8);
     QLabel *lab = new QLabel(label, row);
     lab->setObjectName(QStringLiteral("rowLabel"));
-    lab->setStyleSheet(QStringLiteral("color: %1;").arg(color.name()));
+    // 无效颜色表示走主题文字色（随主题切换自动更新）；有效颜色用于区分各数据源色标
+    if (color.isValid())
+        lab->setStyleSheet(QStringLiteral("color: %1; font-weight: 600;").arg(color.name()));
     QSlider *sl = new QSlider(Qt::Horizontal, row);
     sl->setRange(int(std::lround(minV / step)), int(std::lround(maxV / step)));
     sl->setValue(int(std::lround(qBound(minV, value, maxV) / step)));
@@ -333,6 +412,18 @@ QSlider *SettingsPanel::addSlider(QVBoxLayout *body, const QString &label, const
 
 void SettingsPanel::refresh()
 {
+    if (m_rawDotRow) {
+        bool hasRaw = false;
+        if (m_host.store) {
+            for (const Track &t : m_host.store->tracks()) {
+                if (t.source == TrackSource::RadarRaw) {
+                    hasRaw = true;
+                    break;
+                }
+            }
+        }
+        m_rawDotRow->setVisible(hasRaw);
+    }
     if (!m_batchLabel)
         return;
     const ManageStats st = trackdb::isOpen() ? trackdb::stats() : ManageStats();
@@ -349,3 +440,24 @@ void SettingsPanel::setLineWidthValue(double px)
 }
 double SettingsPanel::pointScaleValue() const { return m_pointScale->value() * 0.1; }
 void SettingsPanel::setPointScaleValue(double scale) { m_pointScale->setValue(int(std::lround(scale / 0.1))); }
+
+void SettingsPanel::syncTrailSeconds(double seconds)
+{
+    if (!m_trailSlider || !m_trailVal)
+        return;
+    const int sec = qBound(0, int(std::lround(seconds)), 600);
+    QSignalBlocker blk(m_trailSlider);
+    m_trailSlider->setValue(sec);
+    m_trailVal->setText(sec <= 0 ? QStringLiteral("全量") : QStringLiteral("%1s").arg(sec));
+}
+
+void SettingsPanel::syncColorMode(int mode)
+{
+    const int m = mode == 1 ? 1 : 0;
+    for (int i = 0; i < 2; ++i) {
+        if (m_colorModeBtns[i]) {
+            QSignalBlocker blk(m_colorModeBtns[i]);
+            m_colorModeBtns[i]->setChecked(i == m);
+        }
+    }
+}

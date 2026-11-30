@@ -17,6 +17,8 @@
 #include "settingspanel.h"
 #include "sidepanels.h"
 #include "track.h"
+#include "trackdiag.h"
+#include "tracklayer.h"
 
 class GlobeWidget;
 class QAction;
@@ -32,10 +34,14 @@ class SourceStrip;
 class ManageState;
 class ManagePanel;
 class FlagStore;
+class RadarSiteStore;
 class RulerState;
 class SpatialLasso;
 class DrawingManager;
 class Point3dWindow;
+class TrackAnalysisWindow;
+class DiagnosticsPanel;
+struct Point3dDataset;
 class DrawingController;
 class MapSourceController;
 class Point3dCoordinator;
@@ -64,11 +70,23 @@ public:
     TrackStore *trackStore() { return &m_store; }
     ReplayController *replay() const { return m_replay; }
 
-    // 单独显示某条航迹（TrackStore 下标），-1 返回全部；回放范围随之切换
+    // 单独显示 / 多选隔离航迹（TrackStore 下标），-1 返回全部；回放范围随之切换
     void isolateTrack(int index);
     int isolatedTrack() const;
+    void toggleIsolatedTrack(int index);          // Ctrl+点击：加入/移出多选对比集合
+    QSet<int> isolatedTracks() const;
+    void zoomToTrack(int index);                  // 右键「缩放至该航迹」
+    void setTrackColorMode(TrackLayer::TrackColorMode mode);
+    TrackLayer::TrackColorMode trackColorMode() const;
+    void stepReplay(int dir);                     // 按当前显示航迹采样点单步前后跳
+    void stepReplayByMs(qint64 deltaMs);          // 按毫秒前后步进
     // 打开「查看点迹数据」窗口（非模态），返回窗口指针
     QDialog *showTrackPoints(int index);
+    // 打开「航迹时序分析与定量对比」窗口（tabIndex: 0=时序曲线, 1=误差对比）
+    TrackAnalysisWindow *showTrackAnalysis(int index = -1, int tabIndex = 0);
+    TrackAnalysisWindow *analysisWindow() const;
+    void setFilterOverlayEnabled(bool on);
+    bool filterOverlayEnabled() const;
     // 新建一个「点迹三维可视化」独立窗口（可多开）
     void showPoint3dWindow();
     QList<Point3dWindow *> point3dWindows() const;   // 当前打开的点迹窗口（回归/演示用）
@@ -86,6 +104,8 @@ public:
     TrackFilterState *filterPanelState() { return &m_filter; }   // 自检用：读筛选状态
     FlagPanel *flagPanel() const { return m_flagPanel; }
     FlagStore *flagStore() const { return m_flags; }
+    RadarSiteStore *radarSites() const { return m_radarSites; }
+    void showRadarSiteDialog();
     RulerState *ruler() const { return m_ruler; }
     SpatialLasso *spatialLasso() const { return m_lasso; }
     DrawingManager *drawing() const;
@@ -96,12 +116,16 @@ public:
     bool drawingBarVisible() const;
     ui::UndoToast *undoToast() const { return m_undoToast; }
     SettingsPanel *settingsPanel() const { return m_settingsPanel; }
+    DiagnosticsPanel *diagnosticsPanel() const { return m_diagPanel; }
+    const trackdiag::TrackDiagBundle &diagBundle() const { return m_diagBundle; }
     void toggleLabels();
     void togglePointDots(int index);     // 「显示/隐藏所有对应点迹」
     bool pointDotsShown(int index) const;
     void setTrackColor(int index);       // 右键「设置颜色」：改该航迹所属数据源（文件）的全部航迹颜色
     void applyTrackColor(int index, const QColor &color);   // 非交互版（自检 / setTrackColor 共用）
     void clearAllPointDots();            // 「清空所有点迹显示」：所有航迹都不再画点迹
+    void setRadarPointMode(RadarPointMode mode);   // 切换雷达航迹点列：平滑 / 关联 / 预测
+    RadarPointMode radarPointMode() const { return m_radarMode; }
     void setAllSourcesVisible(bool visible);   // 隐藏 / 显示所有数据源
     bool allSourcesHidden() const;             // 当前是否所有数据源都是隐藏态
     void resetAllFilters();              // 「重置所有筛选」：回到全部数据原样显示
@@ -144,6 +168,9 @@ private:
     void applyAdsbVisibility();
     void syncReplayToLayer();
     void onTracksImported(int beforeCount, bool firstData);
+    const Point3dDataset *activeDiagDetDataset() const;
+    void syncDiagDetDataset();
+    void loadDetPointsForDiagnostics();
 
     ActivityBar   *m_activityBar = nullptr;
     SidePanel     *m_sidePanel = nullptr;
@@ -166,10 +193,14 @@ private:
     TrackFilterState m_filter;
     FilterPanel *m_filterPanel = nullptr;
     FlagStore *m_flags = nullptr;
+    RadarSiteStore *m_radarSites = nullptr;
     RulerState *m_ruler = nullptr;
     SpatialLasso *m_lasso = nullptr;
     FlagPanel *m_flagPanel = nullptr;
     SettingsPanel *m_settingsPanel = nullptr;
+    DiagnosticsPanel *m_diagPanel = nullptr;
+    trackdiag::TrackDiagBundle m_diagBundle;
+    QPointer<Point3dWindow> m_diagDetWin;
     ui::UndoToast *m_undoToast = nullptr;
 
     DrawingController *m_drawCtrl = nullptr;
@@ -177,14 +208,23 @@ private:
     Point3dCoordinator *m_point3d = nullptr;
     TrackImportCoordinator *m_importCtrl = nullptr;
 
-    QString m_isoKey;                       // 单独显示的航迹（按 key 记，删除航迹后下标会变）
+    QSet<QString> m_isoKeys;                // 单独显示 / 多选对比的航迹集合（按 key 记，删除航迹后下标会变）
     QSet<QString> m_dotKeys;                // 显示点迹的航迹
     QSet<QString> m_overviewDotKeys;        // 进入单条查看前的点迹选择
     bool m_haveOverviewDots = false;
     QAction *m_labelAction = nullptr;
+    QAction *m_batchColorAction = nullptr;       // 视图 → 按航迹批号分色
+    QAction *m_radarPpiAction = nullptr;         // 视图 → 显示雷达 PPI 网格
     QAction *m_hideAllSourcesAction = nullptr;   // 视图 → 隐藏所有数据源 / 显示所有数据源（文字随状态变）
     QAction *m_resetFiltersAction = nullptr;     // 视图 → 重置所有筛选
     QAction *m_clearDotsAction = nullptr;        // 视图 → 清空所有点迹显示
+    RadarPointMode m_radarMode = RadarPointMode::Smooth;
+    QPushButton *m_pointModeBtns[3] = { nullptr, nullptr, nullptr };
+    QAction *m_pointModeActions[3] = { nullptr, nullptr, nullptr };
+    QPushButton *m_filterOverlayBtn = nullptr;
+    QAction *m_filterOverlayAction = nullptr;
+    QAction *m_filterOverlaySub[3] = { nullptr, nullptr, nullptr };
+    QPointer<TrackAnalysisWindow> m_analysisWin;
     QHash<QString, QString> m_batchLabels;       // 来源::文件名 → 数据源显示名（批量数据管理里重命名）
 
     QTimer *m_uiSaveTimer = nullptr;     // UI 状态合并保存

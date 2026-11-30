@@ -1,8 +1,10 @@
 #include "globeoverlay.h"
 #include "drawingmanager.h"
+#include "geocalc.h"
 #include "globecamera.h"
 #include "globedrawcontroller.h"
 #include "maptools.h"
+#include "radarsite.h"
 #include "spatiallasso.h"
 #include "theme.h"
 #include "track.h"
@@ -13,6 +15,7 @@
 #include <QPainterPath>
 #include <QtMath>
 #include <cmath>
+#include <limits>
 
 namespace {
 
@@ -122,10 +125,17 @@ void GlobeOverlay::paintEvent(QPaintEvent *)
     QPainter p(this);
     m_labelsDrawn = m_flagsDrawn = m_rulerMarkersDrawn = m_lassoVerticesDrawn = 0;
     m_featuresDrawn = 0;
+    m_filterOverlayItems = 0;
+    m_compareLinksDrawn = 0;
+    m_radarPpiPrimitives = 0;
+    m_diagnosticsItemsDrawn = 0;
     if (!m_wanted || !m_ctx.camera)
         return;
     p.setRenderHint(QPainter::Antialiasing);
     p.setRenderHint(QPainter::SmoothPixmapTransform);
+    drawRadarSites(p);
+    drawFilterOverlay(p);
+    drawCompareLinks(p);
     drawLabels(p);
     drawFeatures(p);
     drawInProgress(p);
@@ -133,6 +143,8 @@ void GlobeOverlay::paintEvent(QPaintEvent *)
     drawRuler(p);
     drawLasso(p);
     drawFlags(p);
+    drawDiagnosticsOverlay(p);
+    drawFocusPoint(p);
     drawPointTip(p);
 }
 
@@ -634,9 +646,10 @@ void GlobeOverlay::drawPointTip(QPainter &p)
             || m_ctx.tipTrack >= m_ctx.trackStore->size())
         return;
     const Track &t = m_ctx.trackStore->tracks()[m_ctx.tipTrack];
-    if (m_ctx.tipPoint < 0 || m_ctx.tipPoint >= t.points.size())
+    const QVector<TrackPoint> &pts = t.pointsForMode(m_ctx.trackLayer->radarPointMode());
+    if (m_ctx.tipPoint < 0 || m_ctx.tipPoint >= pts.size())
         return;
-    const TrackPoint &pt = t.points[m_ctx.tipPoint];
+    const TrackPoint &pt = pts[m_ctx.tipPoint];
     QPointF sp;
     if (!m_ctx.camera->visiblePos(pt.lon, pt.lat, TrackLayer::kAltitudeM, size(), &sp))
         return;
@@ -658,4 +671,725 @@ void GlobeOverlay::drawPointTip(QPainter &p)
     outline.setAlphaF(0.9);
     drawOutlinedText(p, QPointF(box.left() + pad, box.top() + padY + fm.ascent()), l1, f, Qt::white, outline, 2.0);
     drawOutlinedText(p, QPointF(box.left() + pad, box.top() + padY + lineH + fm.ascent()), l2, f, Qt::white, outline, 2.0);
+}
+
+void GlobeOverlay::drawFocusPoint(QPainter &p)
+{
+    if (!m_ctx.focusValid || !m_ctx.camera)
+        return;
+    QPointF sp;
+    if (!m_ctx.camera->visiblePos(m_ctx.focusLon, m_ctx.focusLat, TrackLayer::kAltitudeM, size(), &sp))
+        return;
+    p.save();
+    const QColor ring(0x38, 0xbd, 0xf8);
+    // 外圈 + 准星十字线 + 内实心点
+    p.setBrush(Qt::NoBrush);
+    p.setPen(QPen(Qt::black, 4.0));
+    p.drawEllipse(sp, 14.0, 14.0);
+    p.setPen(QPen(ring, 2.0));
+    p.drawEllipse(sp, 14.0, 14.0);
+    const double arm = 20.0;
+    const double gap = 6.0;
+    p.drawLine(QPointF(sp.x() - arm, sp.y()), QPointF(sp.x() - gap, sp.y()));
+    p.drawLine(QPointF(sp.x() + gap, sp.y()), QPointF(sp.x() + arm, sp.y()));
+    p.drawLine(QPointF(sp.x(), sp.y() - arm), QPointF(sp.x(), sp.y() - gap));
+    p.drawLine(QPointF(sp.x(), sp.y() + gap), QPointF(sp.x(), sp.y() + arm));
+    p.setPen(QPen(Qt::black, 1.5));
+    p.setBrush(ring);
+    p.drawEllipse(sp, 4.0, 4.0);
+    if (!m_ctx.focusLabel.isEmpty()) {
+        const QFont f = remFont(0.857, true);
+        const QFontMetricsF fm(f);
+        const QPointF base(sp.x() + 18.0, sp.y() - 6.0);
+        drawOutlinedText(p, base, m_ctx.focusLabel, f, ring, Qt::black, 2.5);
+    }
+    p.restore();
+}
+
+void GlobeOverlay::drawFilterOverlay(QPainter &p)
+{
+    m_filterOverlayItems = 0;
+    const FilterOverlayState &st = m_ctx.filterOverlay;
+    if (!st.enabled || !m_ctx.camera || !m_ctx.trackStore || !m_ctx.trackLayer)
+        return;
+    const QSize vp = size();
+    const GlobeCamera &cam = *m_ctx.camera;
+    const TrackLayer *layer = m_ctx.trackLayer;
+    const QVector<Track> &tracks = m_ctx.trackStore->tracks();
+
+    const bool replay = layer->isReplayActive();
+    const qint64 rTime = layer->replayTimeMs();
+    const double trailSec = layer->trailSeconds();
+    const qint64 winLo = (replay && trailSec > 0.0) ? (rTime - qint64(trailSec * 1000.0)) : std::numeric_limits<qint64>::min();
+    const qint64 winHi = replay ? rTime : std::numeric_limits<qint64>::max();
+
+    auto inWindow = [winLo, winHi](qint64 t) { return t >= winLo && t <= winHi; };
+
+    // 防止全量几千条航迹同时开启叠加导致软绘卡顿：上限 5000 点
+    const int kPointBudget = 5000;
+    int budgetUsed = 0;
+    bool budgetHit = false;
+
+    const QColor colAssc(0x22, 0xc5, 0x5e);     // 绿：关联点（空心菱形）
+    const QColor colPred(0xf5, 0x9e, 0x0b);     // 琥珀：预测点（叉号+虚线）
+    const QColor colRes(0xf4, 0x3f, 0x5e);      // 玫红：预测 -> 关联 残差新息线
+
+    p.save();
+    for (int i = 0; i < tracks.size(); ++i) {
+        if (!layer->isTrackShown(i))
+            continue;
+        const Track &t = tracks[i];
+        if (t.source != TrackSource::Radar || (!t.hasRawPoints() && !t.hasPredPoints()))
+            continue;
+        const int need = t.rawPoints.size() + t.predPoints.size();
+        if (budgetUsed > 0 && budgetUsed + need > kPointBudget) {
+            budgetHit = true;
+            break;
+        }
+        budgetUsed += need;
+
+        // 1) 预测点折线 + × 标记
+        if (st.showPredicted && t.hasPredPoints()) {
+            QPen dashPen(QColor(colPred.red(), colPred.green(), colPred.blue(), 190), 1.4, Qt::DashLine);
+            p.setPen(dashPen);
+            p.setBrush(Qt::NoBrush);
+            QPolygonF poly;
+            for (const TrackPoint &pt : t.predPoints) {
+                if (!inWindow(pt.t))
+                    continue;
+                QPointF sp;
+                if (cam.visiblePos(pt.lon, pt.lat, TrackLayer::kAltitudeM, vp, &sp)) {
+                    poly.append(sp);
+                } else if (poly.size() >= 2) {
+                    p.drawPolyline(poly);
+                    poly.clear();
+                } else {
+                    poly.clear();
+                }
+            }
+            if (poly.size() >= 2)
+                p.drawPolyline(poly);
+
+            p.setPen(QPen(colPred, 1.5));
+            for (const TrackPoint &pt : t.predPoints) {
+                if (!inWindow(pt.t))
+                    continue;
+                QPointF sp;
+                if (!cam.visiblePos(pt.lon, pt.lat, TrackLayer::kAltitudeM, vp, &sp))
+                    continue;
+                const double r = 3.2;
+                p.drawLine(QPointF(sp.x() - r, sp.y() - r), QPointF(sp.x() + r, sp.y() + r));
+                p.drawLine(QPointF(sp.x() - r, sp.y() + r), QPointF(sp.x() + r, sp.y() - r));
+                ++m_filterOverlayItems;
+            }
+        }
+
+        // 2) 预测 -> 关联 残差新息连线
+        if (st.showResiduals && t.hasRawPoints() && t.hasPredPoints()) {
+            const QVector<trackanalysis::FilterResidualPoint> res = trackanalysis::computeFilterResiduals(t);
+            p.setPen(QPen(QColor(colRes.red(), colRes.green(), colRes.blue(), 220), 1.6, Qt::SolidLine));
+            for (const auto &r : res) {
+                if (!r.hasPred || !inWindow(r.timeMs))
+                    continue;
+                QPointF spP, spA;
+                if (cam.visiblePos(r.predLon, r.predLat, TrackLayer::kAltitudeM, vp, &spP)
+                        && cam.visiblePos(r.asscLon, r.asscLat, TrackLayer::kAltitudeM, vp, &spA)) {
+                    p.drawLine(spP, spA);
+                    ++m_filterOverlayItems;
+                }
+            }
+        }
+
+        // 3) 关联点（空心菱形）
+        if (st.showAssociated && t.hasRawPoints()) {
+            p.setPen(QPen(colAssc, 1.6));
+            p.setBrush(QColor(colAssc.red(), colAssc.green(), colAssc.blue(), 60));
+            for (const TrackPoint &pt : t.rawPoints) {
+                if (!inWindow(pt.t))
+                    continue;
+                QPointF sp;
+                if (!cam.visiblePos(pt.lon, pt.lat, TrackLayer::kAltitudeM, vp, &sp))
+                    continue;
+                const double r = 4.2;
+                const QPointF dia[4] = {
+                    QPointF(sp.x(), sp.y() - r), QPointF(sp.x() + r, sp.y()),
+                    QPointF(sp.x(), sp.y() + r), QPointF(sp.x() - r, sp.y())
+                };
+                p.drawPolygon(dia, 4);
+                ++m_filterOverlayItems;
+            }
+        }
+    }
+
+    // 右上角轻量图例（开启叠加对比时常驻）
+    const QFont f = remFont(0.78, false);
+    const QFontMetricsF fm(f);
+    QString legend = QStringLiteral("滤波叠加：◇关联点  ×预测点  —新息残差");
+    if (budgetHit)
+        legend += QStringLiteral("（已达上限，请独显或筛选少量航迹）");
+    const double w = fm.horizontalAdvance(legend) + 16.0;
+    const double h = fm.height() + 8.0;
+    const QRectF box(width() - w - 12.0, 10.0, w, h);
+    p.setPen(QPen(QColor(255, 255, 255, 60), 1.0));
+    p.setBrush(QColor(15, 23, 42, 190));
+    p.drawRoundedRect(box, 4.0, 4.0);
+    p.setFont(f);
+    p.setPen(Qt::white);
+    p.drawText(box, Qt::AlignCenter, legend);
+    p.restore();
+}
+
+void GlobeOverlay::drawCompareLinks(QPainter &p)
+{
+    m_compareLinksDrawn = 0;
+    if (!m_ctx.compareLinksVisible || !m_ctx.compareSamples || m_ctx.compareSamples->isEmpty() || !m_ctx.camera)
+        return;
+    const QSize vp = size();
+    const GlobeCamera &cam = *m_ctx.camera;
+    const QVector<trackanalysis::TrackDiffSample> &samples = *m_ctx.compareSamples;
+
+    p.save();
+    for (int i = 0; i < samples.size(); ++i) {
+        const auto &s = samples[i];
+        QPointF spA, spB;
+        if (!cam.visiblePos(s.lonA, s.latA, TrackLayer::kAltitudeM, vp, &spA)
+                || !cam.visiblePos(s.lonB, s.latB, TrackLayer::kAltitudeM, vp, &spB))
+            continue;
+        const bool isMax = (i == m_ctx.compareMaxIdx);
+        p.setPen(QPen(isMax ? QColor(0xef, 0x44, 0x44) : QColor(0xec, 0x48, 0x99, 195),
+                      isMax ? 2.6 : 1.4));
+        p.drawLine(spA, spB);
+        if (isMax) {
+            p.setBrush(QColor(0xef, 0x44, 0x44));
+            p.drawEllipse(spB, 4.5, 4.5);
+            const QFont f = remFont(0.8, true);
+            const QString txt = QStringLiteral("Max %1 km").arg(s.geoDistKm, 0, 'f', 2);
+            drawOutlinedText(p, QPointF(spB.x() + 8.0, spB.y() - 6.0), txt, f,
+                             QColor(0xff, 0x80, 0x80), Qt::black, 2.2);
+        }
+        ++m_compareLinksDrawn;
+    }
+    p.restore();
+}
+
+void GlobeOverlay::drawRadarSites(QPainter &p)
+{
+    m_radarPpiPrimitives = 0;
+    const RadarSiteStore *store = m_ctx.radarSites;
+    if (!store || !store->ppiVisible() || store->sites().isEmpty() || !m_ctx.camera)
+        return;
+    const QSize vp = size();
+    const GlobeCamera &cam = *m_ctx.camera;
+    const QFont lblFont = remFont(0.76, true);
+    const QFont tickFont = remFont(0.70, false);
+
+    // 沿指定半径从 az0 到 az1 采样球面等距弧并投影为屏幕上可见折线段
+    auto drawRangeArc = [&](double aLat, double aLon, double rKm, double az0, double az1,
+                            const QPen &pen, QPointF *lastVisible = nullptr) {
+        double span = az1 - az0;
+        if (span <= 0.0)
+            span += 360.0;
+        const int steps = qBound(16, int(std::ceil(span / 2.0)), 180);
+        p.setPen(pen);
+        p.setBrush(Qt::NoBrush);
+        QPolygonF seg;
+        bool hasLast = false;
+        for (int k = 0; k <= steps; ++k) {
+            const double az = az0 + span * double(k) / double(steps);
+            double lat = 0.0, lon = 0.0;
+            if (!geocalc::destination(aLat, aLon, az, rKm, &lat, &lon))
+                continue;
+            QPointF sp;
+            if (cam.visiblePos(lon, lat, 0.0, vp, &sp)) {
+                seg.append(sp);
+                if (lastVisible) {
+                    *lastVisible = sp;
+                    hasLast = true;
+                }
+            } else if (seg.size() >= 2) {
+                p.drawPolyline(seg);
+                ++m_radarPpiPrimitives;
+                seg.clear();
+            } else {
+                seg.clear();
+            }
+        }
+        if (seg.size() >= 2) {
+            p.drawPolyline(seg);
+            ++m_radarPpiPrimitives;
+        }
+        return hasLast;
+    };
+
+    p.save();
+    for (const RadarSite &s : store->sites()) {
+        if (!s.visible || !s.isValid())
+            continue;
+        double aLat = 0.0, aLon = 0.0;
+        if (!s.anchorLatLon(&aLat, &aLon))
+            continue;
+        const QColor base = s.color.isValid() ? s.color : QColor(0x38, 0xbd, 0xf8);
+
+        // 1) 探测扇区与同心距离环 + 方位射线
+        if (s.maxRangeKm > 0.0 && (s.hasSector || s.showFullRings)) {
+            const double az0 = s.showFullRings ? 0.0 : s.startAzDeg;
+            const double az1 = s.showFullRings ? 360.0 : s.endAzDeg;
+            double azSpan = az1 - az0;
+            if (azSpan <= 0.0)
+                azSpan += 360.0;
+
+            // 半透明探测扇区底色填充（仅在非整圆扇区时）
+            if (!s.showFullRings && azSpan < 359.5) {
+                QPolygonF sectorPoly;
+                const int steps = qBound(12, int(std::ceil(azSpan / 3.0)), 120);
+                bool allVis = true;
+                for (int k = 0; k <= steps; ++k) {
+                    double la = 0.0, lo = 0.0;
+                    if (geocalc::destination(aLat, aLon, az0 + azSpan * double(k) / double(steps), s.maxRangeKm, &la, &lo)) {
+                        QPointF sp;
+                        if (cam.visiblePos(lo, la, 0.0, vp, &sp))
+                            sectorPoly.append(sp);
+                        else
+                            allVis = false;
+                    }
+                }
+                if (s.minRangeKm > 1.0) {
+                    for (int k = steps; k >= 0; --k) {
+                        double la = 0.0, lo = 0.0;
+                        if (geocalc::destination(aLat, aLon, az0 + azSpan * double(k) / double(steps), s.minRangeKm, &la, &lo)) {
+                            QPointF sp;
+                            if (cam.visiblePos(lo, la, 0.0, vp, &sp))
+                                sectorPoly.append(sp);
+                            else
+                                allVis = false;
+                        }
+                    }
+                } else {
+                    QPointF cSp;
+                    if (cam.visiblePos(aLon, aLat, 0.0, vp, &cSp))
+                        sectorPoly.append(cSp);
+                    else
+                        allVis = false;
+                }
+                if (allVis && sectorPoly.size() >= 3) {
+                    QColor fill = base;
+                    fill.setAlpha(28);
+                    p.setPen(Qt::NoPen);
+                    p.setBrush(fill);
+                    p.drawPolygon(sectorPoly);
+                    ++m_radarPpiPrimitives;
+                }
+            }
+
+            // 同心距离环（按步长取整）
+            const double stepKm = s.effectiveRingStepKm();
+            QColor gridCol = base;
+            gridCol.setAlpha(120);
+            const QPen ringPen(gridCol, 1.0, Qt::SolidLine);
+            const QPen edgePen(QColor(base.red(), base.green(), base.blue(), 210), 1.6, Qt::SolidLine);
+
+            if (s.minRangeKm > 1.0)
+                drawRangeArc(aLat, aLon, s.minRangeKm, az0, az1, edgePen);
+            QPointF outerEnd;
+            if (drawRangeArc(aLat, aLon, s.maxRangeKm, az0, az1, edgePen, &outerEnd)) {
+                drawOutlinedText(p, outerEnd + QPointF(6.0, 4.0),
+                                 QStringLiteral("%1km").arg(s.maxRangeKm, 0, 'f', 0),
+                                 tickFont, base, Qt::black, 2.0);
+            }
+            const double firstRing = std::ceil(qMax(stepKm, s.minRangeKm + 1e-3) / stepKm) * stepKm;
+            for (double r = firstRing; r < s.maxRangeKm - stepKm * 0.15; r += stepKm) {
+                QPointF endPt;
+                if (drawRangeArc(aLat, aLon, r, az0, az1, ringPen, &endPt)) {
+                    drawOutlinedText(p, endPt + QPointF(5.0, 4.0),
+                                     QStringLiteral("%1km").arg(r, 0, 'f', 0),
+                                     tickFont, base.lighter(115), Qt::black, 1.8);
+                }
+            }
+
+            // 方位射线（边缘线 + 步长网格线）
+            const double azStep = qBound(2.0, s.azStepDeg, 90.0);
+            auto drawRay = [&](double az, const QPen &pen, const QString &tag) {
+                double la0 = aLat, lo0 = aLon, la1 = aLat, lo1 = aLon;
+                if (s.minRangeKm > 1.0)
+                    geocalc::destination(aLat, aLon, az, s.minRangeKm, &la0, &lo0);
+                if (!geocalc::destination(aLat, aLon, az, s.maxRangeKm, &la1, &lo1))
+                    return;
+                p.setPen(pen);
+                p.setBrush(Qt::NoBrush);
+                for (const QPolygonF &line : cam.geodesicLines(la0, lo0, la1, lo1, vp)) {
+                    p.drawPolyline(line);
+                    ++m_radarPpiPrimitives;
+                }
+                QPointF tip;
+                if (!tag.isEmpty() && cam.visiblePos(lo1, la1, 0.0, vp, &tip))
+                    drawOutlinedText(p, tip + QPointF(4.0, -4.0), tag, tickFont, base, Qt::black, 1.8);
+            };
+
+            if (!s.showFullRings && azSpan < 359.5) {
+                drawRay(az0, edgePen, QStringLiteral("%1°").arg(az0, 0, 'f', 1));
+                drawRay(az1, edgePen, QStringLiteral("%1°").arg(az1, 0, 'f', 1));
+                const double firstAz = std::ceil((az0 + 1e-3) / azStep) * azStep;
+                for (double a = firstAz; a < az0 + azSpan - 1e-3; a += azStep)
+                    drawRay(a, ringPen, QStringLiteral("%1°").arg(std::fmod(a + 360.0, 360.0), 0, 'f', 0));
+            } else {
+                for (double a = 0.0; a < 360.0 - 1e-3; a += qMax(15.0, azStep))
+                    drawRay(a, ringPen, QStringLiteral("%1°").arg(a, 0, 'f', 0));
+            }
+
+            // 波束中心指向轴
+            if (std::isfinite(s.beamDirDeg)) {
+                QPen beamPen(QColor(0xf5, 0x9e, 0x0b, 210), 1.5, Qt::DashDotLine);
+                drawRay(s.beamDirDeg, beamPen, QStringLiteral("Beam %1°").arg(s.beamDirDeg, 0, 'f', 0));
+            }
+        }
+
+        // 2) 双基地 Tx-Rx 基线
+        if (s.hasTx && s.hasRx) {
+            p.setPen(QPen(QColor(0xf5, 0x9e, 0x0b, 175), 1.4, Qt::DashLine));
+            for (const QPolygonF &line : cam.geodesicLines(s.txLat, s.txLon, s.rxLat, s.rxLon, vp)) {
+                p.drawPolyline(line);
+                ++m_radarPpiPrimitives;
+            }
+        }
+
+        // 3) 接收站 Rx 与发射站 Tx 站点图标
+        if (s.hasRx) {
+            QPointF sp;
+            if (cam.visiblePos(s.rxLon, s.rxLat, 0.0, vp, &sp)) {
+                p.setPen(QPen(Qt::black, 3.0));
+                p.setBrush(base);
+                p.drawEllipse(sp, 6.0, 6.0);
+                p.setPen(QPen(Qt::white, 1.5));
+                p.drawEllipse(sp, 6.0, 6.0);
+                p.setBrush(Qt::NoBrush);
+                p.setPen(QPen(base, 1.4));
+                p.drawEllipse(sp, 11.0, 11.0);
+                drawOutlinedText(p, sp + QPointF(13.0, 4.0),
+                                 QStringLiteral("%1 (Rx)").arg(s.name), lblFont, base, Qt::black, 2.2);
+                ++m_radarPpiPrimitives;
+            }
+        }
+        if (s.hasTx) {
+            QPointF sp;
+            if (cam.visiblePos(s.txLon, s.txLat, 0.0, vp, &sp)) {
+                const QColor txCol(0xf5, 0x9e, 0x0b);
+                const QPointF tri[3] = {
+                    QPointF(sp.x(), sp.y() - 7.5),
+                    QPointF(sp.x() + 6.8, sp.y() + 5.5),
+                    QPointF(sp.x() - 6.8, sp.y() + 5.5)
+                };
+                p.setPen(QPen(Qt::black, 2.6));
+                p.setBrush(txCol);
+                p.drawPolygon(tri, 3);
+                p.setPen(QPen(Qt::white, 1.3));
+                p.drawPolygon(tri, 3);
+                drawOutlinedText(p, sp + QPointF(11.0, 4.0),
+                                 QStringLiteral("%1 (Tx)").arg(s.name), lblFont, txCol, Qt::black, 2.2);
+                ++m_radarPpiPrimitives;
+            }
+        }
+    }
+    p.restore();
+}
+
+void GlobeOverlay::drawDiagnosticsOverlay(QPainter &p)
+{
+    m_diagnosticsItemsDrawn = 0;
+    if (!m_ctx.camera)
+        return;
+    const bool drawGate = m_ctx.gateAutopsyVisible && m_ctx.gateAutopsy && !m_ctx.gateAutopsy->frames.isEmpty();
+    const bool drawFrag = m_ctx.fragmentBridgeVisible && m_ctx.trackStore
+                          && m_ctx.fragmentIdxA >= 0 && m_ctx.fragmentIdxB >= 0
+                          && m_ctx.fragmentIdxA < m_ctx.trackStore->size()
+                          && m_ctx.fragmentIdxB < m_ctx.trackStore->size();
+    const bool drawOrphan = m_ctx.orphanClusterVisible && m_ctx.orphanPoints && !m_ctx.orphanPoints->isEmpty();
+    if (!drawGate && !drawFrag && !drawOrphan)
+        return;
+
+    const QSize vp = size();
+    const GlobeCamera &cam = *m_ctx.camera;
+    const QFont lblFont = remFont(0.76, true);
+    const QFont smallFont = remFont(0.70, false);
+
+    auto diagRangeKm = [](double r) -> double {
+        if (!std::isfinite(r))
+            return 0.0;
+        return r > 20000.0 ? (r / 1000.0) : r;
+    };
+
+    bool hasAnchor = false;
+    double aLat = 0.0, aLon = 0.0;
+    if (m_ctx.radarSites) {
+        const RadarSite *site = m_ctx.radarSites->activeSite();
+        if (site && site->anchorLatLon(&aLat, &aLon))
+            hasAnchor = true;
+    }
+
+    p.save();
+
+    // 1) 断航波门尸检：预测轨迹 + 1x/2x 波门边界框 + 候选点标记
+    if (drawGate) {
+        const trackdiag::GateAutopsyResult &res = *m_ctx.gateAutopsy;
+        const QColor colGate1(0xf9, 0x73, 0x16);    // 亮橙：1x 关联波门
+        const QColor colGate2(0xfb, 0xbf, 0x24);    // 琥珀：2x 候选搜索框
+        const QColor colIn(0x22, 0xc5, 0x5e);       // 绿：门内未抢占/已关联
+        const QColor colStolen(0xec, 0x48, 0x99);   // 玫红：门内被其他批号抢占
+        const QColor colOutSafe(0xfa, 0xcc, 0x15);  // 黄：门外 2x 候选
+
+        auto drawGateBox = [&](const trackdiag::GateAutopsyFrame &fr, double scale,
+                               const QPen &pen, const QColor &fillCol) {
+            const double gRKm = qMax(0.5, diagRangeKm(double(fr.gateR)) * scale);
+            const double gAz = qMax(0.15, double(fr.gateAz) * scale);
+            QPolygonF poly;
+            bool allVis = true;
+            if (hasAnchor && std::isfinite(fr.predR) && std::isfinite(fr.predAz)) {
+                const double rCenter = diagRangeKm(double(fr.predR));
+                const double r0 = qMax(0.5, rCenter - gRKm);
+                const double r1 = rCenter + gRKm;
+                const double az0 = double(fr.predAz) - gAz;
+                const double az1 = double(fr.predAz) + gAz;
+                const int segs = 8;
+                auto pushPolar = [&](double rKm, double azDeg) {
+                    double la = 0.0, lo = 0.0;
+                    if (!geocalc::destination(aLat, aLon, azDeg, rKm, &la, &lo)) {
+                        allVis = false;
+                        return;
+                    }
+                    QPointF sp;
+                    if (cam.visiblePos(lo, la, TrackLayer::kAltitudeM, vp, &sp))
+                        poly.append(sp);
+                    else
+                        allVis = false;
+                };
+                for (int k = 0; k <= segs; ++k)
+                    pushPolar(r0, az0 + (az1 - az0) * double(k) / double(segs));
+                for (int k = 0; k <= segs; ++k)
+                    pushPolar(r1, az1 - (az1 - az0) * double(k) / double(segs));
+            } else if (std::isfinite(fr.predLat) && std::isfinite(fr.predLon)) {
+                const double dLat = gRKm / 111.0;
+                const double cosLat = qMax(0.2, std::cos(qDegreesToRadians(fr.predLat)));
+                const double dLon = gRKm / (111.0 * cosLat);
+                const double lats[4] = { fr.predLat - dLat, fr.predLat - dLat, fr.predLat + dLat, fr.predLat + dLat };
+                const double lons[4] = { fr.predLon - dLon, fr.predLon + dLon, fr.predLon + dLon, fr.predLon - dLon };
+                for (int k = 0; k < 4; ++k) {
+                    QPointF sp;
+                    if (cam.visiblePos(lons[k], lats[k], TrackLayer::kAltitudeM, vp, &sp))
+                        poly.append(sp);
+                    else
+                        allVis = false;
+                }
+            } else {
+                return;
+            }
+            if (poly.size() >= 3 && allVis) {
+                p.setPen(pen);
+                p.setBrush(fillCol.isValid() ? QBrush(fillCol) : QBrush(Qt::NoBrush));
+                p.drawPolygon(poly);
+                ++m_diagnosticsItemsDrawn;
+            }
+        };
+
+        // 预测外推折线
+        QPolygonF predLine;
+        for (const trackdiag::GateAutopsyFrame &fr : res.frames) {
+            if (!std::isfinite(fr.predLat) || !std::isfinite(fr.predLon))
+                continue;
+            QPointF sp;
+            if (cam.visiblePos(fr.predLon, fr.predLat, TrackLayer::kAltitudeM, vp, &sp))
+                predLine.append(sp);
+        }
+        if (predLine.size() >= 2) {
+            QPen pathPen(QColor(0xf9, 0x73, 0x16, 210), 2.0, Qt::DashLine);
+            p.setPen(pathPen);
+            p.setBrush(Qt::NoBrush);
+            p.drawPolyline(predLine);
+            ++m_diagnosticsItemsDrawn;
+        }
+
+        const int nFrames = res.frames.size();
+        for (int fi = 0; fi < nFrames; ++fi) {
+            const trackdiag::GateAutopsyFrame &fr = res.frames.at(fi);
+            const bool isEdgeFrame = (fi == 0 || fi == nFrames - 1);
+
+            // 2x 虚线外框 + 1x 实线波门框
+            QPen pen2(QColor(colGate2.red(), colGate2.green(), colGate2.blue(), 135), 1.2, Qt::DashLine);
+            drawGateBox(fr, 2.0, pen2, QColor());
+            QPen pen1(QColor(colGate1.red(), colGate1.green(), colGate1.blue(), 225), isEdgeFrame ? 2.0 : 1.5);
+            drawGateBox(fr, 1.0, pen1, QColor(colGate1.red(), colGate1.green(), colGate1.blue(), 28));
+
+            // 预测点中心标记
+            if (std::isfinite(fr.predLat) && std::isfinite(fr.predLon)) {
+                QPointF sp;
+                if (cam.visiblePos(fr.predLon, fr.predLat, TrackLayer::kAltitudeM, vp, &sp)) {
+                    const double r = 4.2;
+                    p.setPen(QPen(Qt::black, 2.6));
+                    p.drawLine(QPointF(sp.x() - r, sp.y() - r), QPointF(sp.x() + r, sp.y() + r));
+                    p.drawLine(QPointF(sp.x() - r, sp.y() + r), QPointF(sp.x() + r, sp.y() - r));
+                    p.setPen(QPen(colGate1, 1.6));
+                    p.drawLine(QPointF(sp.x() - r, sp.y() - r), QPointF(sp.x() + r, sp.y() + r));
+                    p.drawLine(QPointF(sp.x() - r, sp.y() + r), QPointF(sp.x() + r, sp.y() - r));
+                    ++m_diagnosticsItemsDrawn;
+                    if (isEdgeFrame) {
+                        drawOutlinedText(p, sp + QPointF(8.0, -5.0),
+                                         QStringLiteral("波门 F%1").arg(fr.frameId),
+                                         smallFont, colGate2, Qt::black, 2.0);
+                    }
+                }
+            }
+
+            // 2x 波门候选检测点高亮标记
+            for (int ci = 0; ci < fr.candidates.size(); ++ci) {
+                const trackdiag::GateCandidate &c = fr.candidates.at(ci);
+                double cLat = fr.predLat;
+                double cLon = fr.predLon;
+                bool posOk = false;
+                if (hasAnchor && std::isfinite(c.range) && std::isfinite(c.az)) {
+                    posOk = geocalc::destination(aLat, aLon, double(c.az), diagRangeKm(double(c.range)), &cLat, &cLon);
+                } else if (std::isfinite(fr.predLat) && std::isfinite(fr.predLon)) {
+                    const double drKm = diagRangeKm(double(c.dR));
+                    const double cosLat = qMax(0.2, std::cos(qDegreesToRadians(fr.predLat)));
+                    cLat = fr.predLat + drKm / 111.0;
+                    cLon = fr.predLon + (std::isfinite(c.dAz) ? (c.dAz * 0.2) : 0.0) / cosLat;
+                    posOk = true;
+                }
+                if (!posOk)
+                    continue;
+                QPointF sp;
+                if (!cam.visiblePos(cLon, cLat, TrackLayer::kAltitudeM, vp, &sp))
+                    continue;
+                const QColor cCol = c.insideGate ? (c.ownerBatchNo > 0 ? colStolen : colIn) : colOutSafe;
+                p.setPen(QPen(Qt::black, 1.5));
+                p.setBrush(cCol);
+                if (c.insideGate) {
+                    const double r = 5.0;
+                    const QPointF dia[4] = {
+                        QPointF(sp.x(), sp.y() - r), QPointF(sp.x() + r, sp.y()),
+                        QPointF(sp.x(), sp.y() + r), QPointF(sp.x() - r, sp.y())
+                    };
+                    p.drawPolygon(dia, 4);
+                } else {
+                    p.drawEllipse(sp, 3.8, 3.8);
+                }
+                ++m_diagnosticsItemsDrawn;
+                if (ci < 3 && isEdgeFrame) {
+                    const QString tag = c.ownerBatchNo > 0
+                        ? QStringLiteral("P%1→T%2").arg(c.pointId).arg(c.ownerBatchNo)
+                        : QStringLiteral("P%1 %2dB").arg(c.pointId).arg(double(c.snr), 0, 'f', 0);
+                    drawOutlinedText(p, sp + QPointF(7.0, 4.0), tag, smallFont, cCol, Qt::black, 1.8);
+                }
+            }
+        }
+    }
+
+    // 2) 断批重起桥接：A 末点 -> B 起点 高亮虚线箭头与间隔标注
+    if (drawFrag) {
+        const Track &trA = m_ctx.trackStore->tracks().at(m_ctx.fragmentIdxA);
+        const Track &trB = m_ctx.trackStore->tracks().at(m_ctx.fragmentIdxB);
+        const RadarPointMode mode = m_ctx.trackLayer ? m_ctx.trackLayer->radarPointMode() : RadarPointMode::Smooth;
+        const QVector<TrackPoint> &ptsA = trA.pointsForMode(mode);
+        const QVector<TrackPoint> &ptsB = trB.pointsForMode(mode);
+        if (!ptsA.isEmpty() && !ptsB.isEmpty()) {
+            const TrackPoint &endA = ptsA.last();
+            const TrackPoint &startB = ptsB.first();
+            const QColor colBridge(0xf9, 0x73, 0x16);
+            QPen bridgePen(colBridge, 2.6, Qt::CustomDashLine, Qt::RoundCap, Qt::RoundJoin);
+            bridgePen.setDashPattern(QVector<qreal>() << 7.0 << 5.0);
+            p.setPen(bridgePen);
+            p.setBrush(Qt::NoBrush);
+            const QVector<QPolygonF> lines = cam.geodesicLines(endA.lat, endA.lon, startB.lat, startB.lon, vp);
+            for (const QPolygonF &line : lines) {
+                p.drawPolyline(line);
+                ++m_diagnosticsItemsDrawn;
+            }
+            QPointF spA, spB;
+            const bool visA = cam.visiblePos(endA.lon, endA.lat, TrackLayer::kAltitudeM, vp, &spA);
+            const bool visB = cam.visiblePos(startB.lon, startB.lat, TrackLayer::kAltitudeM, vp, &spB);
+            if (visA) {
+                p.setPen(QPen(Qt::black, 1.8));
+                p.setBrush(QColor(0xef, 0x44, 0x44));
+                p.drawEllipse(spA, 5.5, 5.5);
+                ++m_diagnosticsItemsDrawn;
+            }
+            if (visB) {
+                // 箭头指向 B 起点
+                QPointF prevPt = spA;
+                if (!lines.isEmpty() && lines.last().size() >= 2)
+                    prevPt = lines.last().at(lines.last().size() - 2);
+                const QPointF dir = spB - prevPt;
+                const double len = std::hypot(dir.x(), dir.y());
+                if (len > 2.0) {
+                    const QPointF u(dir.x() / len, dir.y() / len);
+                    const QPointF n(-u.y(), u.x());
+                    const double arrowLen = 12.0;
+                    const double arrowHalfW = 5.5;
+                    const QPointF tri[3] = {
+                        spB,
+                        spB - u * arrowLen + n * arrowHalfW,
+                        spB - u * arrowLen - n * arrowHalfW
+                    };
+                    p.setPen(QPen(Qt::black, 1.4));
+                    p.setBrush(colBridge);
+                    p.drawPolygon(tri, 3);
+                } else {
+                    p.setPen(QPen(Qt::black, 1.8));
+                    p.setBrush(QColor(0x22, 0xc5, 0x5e));
+                    p.drawEllipse(spB, 5.5, 5.5);
+                }
+                ++m_diagnosticsItemsDrawn;
+            }
+            if (visA && visB) {
+                const double gapSec = double(startB.t - endA.t) / 1000.0;
+                const double distKm = geocalc::vincentyKm(endA.lat, endA.lon, startB.lat, startB.lon);
+                const QPointF mid = 0.5 * (spA + spB);
+                const QString tag = QStringLiteral("断批桥接 %1→%2  Δt=%3s · %4km")
+                                        .arg(trA.id, trB.id)
+                                        .arg(gapSec, 0, 'f', 1)
+                                        .arg(distKm, 0, 'f', 1);
+                drawOutlinedText(p, mid + QPointF(8.0, -8.0), tag, lblFont, QColor(0xfd, 0xba, 0x74), Qt::black, 2.4);
+            }
+        }
+    }
+
+    // 3) 未关联漏网点迹链：经激活雷达站极坐标正算投影到地图
+    if (drawOrphan && hasAnchor) {
+        const QColor colChain(0xe8, 0x79, 0xf9);   // 亮品红
+        const QColor colDot(0x22, 0xd3, 0xee);     // 青色高亮点
+        QPolygonF chainPoly;
+        QVector<QPointF> dotPts;
+        dotPts.reserve(m_ctx.orphanPoints->size());
+        for (const DiagOrphanPoint &op : *m_ctx.orphanPoints) {
+            if (!std::isfinite(op.rangeKm) || !std::isfinite(op.azDeg) || op.rangeKm <= 0.0)
+                continue;
+            double la = 0.0, lo = 0.0;
+            if (!geocalc::destination(aLat, aLon, op.azDeg, op.rangeKm, &la, &lo))
+                continue;
+            QPointF sp;
+            if (cam.visiblePos(lo, la, TrackLayer::kAltitudeM, vp, &sp)) {
+                chainPoly.append(sp);
+                dotPts.append(sp);
+            }
+        }
+        if (chainPoly.size() >= 2) {
+            QPen chainPen(colChain, 2.2, Qt::DashLine);
+            p.setPen(chainPen);
+            p.setBrush(Qt::NoBrush);
+            p.drawPolyline(chainPoly);
+            ++m_diagnosticsItemsDrawn;
+        }
+        p.setPen(QPen(Qt::black, 1.5));
+        p.setBrush(colDot);
+        for (const QPointF &sp : qAsConst(dotPts)) {
+            p.drawEllipse(sp, 4.5, 4.5);
+            ++m_diagnosticsItemsDrawn;
+        }
+        if (!dotPts.isEmpty()) {
+            const QString tag = QStringLiteral("漏批链 #%1（%2点 · SNR %3dB）")
+                                    .arg(m_ctx.orphanClusterId)
+                                    .arg(m_ctx.orphanPointCount)
+                                    .arg(double(m_ctx.orphanMeanSnr), 0, 'f', 1);
+            drawOutlinedText(p, dotPts.first() + QPointF(9.0, -7.0), tag, lblFont, colDot, Qt::black, 2.3);
+        }
+    }
+
+    p.restore();
 }

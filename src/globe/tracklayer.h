@@ -6,6 +6,7 @@
 #include <QColor>
 #include <QHash>
 #include <QPointF>
+#include <QSet>
 #include <QSize>
 #include <QSizeF>
 #include <QString>
@@ -46,12 +47,19 @@ public:
     void setSceneGcj(bool on);
     bool sceneGcj() const { return m_sceneGcj; }
 
+    // 雷达航迹点列模式（平滑 / 关联 / 预测）：一次导入后即时切换，触发静态/动态/拾取缓存重建
+    void setRadarPointMode(RadarPointMode mode);
+    RadarPointMode radarPointMode() const { return m_radarMode; }
+
     // 数据与显示状态（任何时候都可调用，下次 draw 时生效）
     void setStore(const TrackStore *store);
     void setGroupVisible(const QString &groupKey, bool visible);
     bool isGroupVisible(const QString &groupKey) const;
     void setReplay(bool active, qint64 timeMs);
     void setTrailSeconds(double seconds);   // <= 0 表示显示全部历史
+    bool isReplayActive() const { return m_replay; }
+    qint64 replayTimeMs() const { return m_replayTime; }
+    double trailSeconds() const { return m_trailSeconds; }
 
     // 绘制属性（SettingsPanel）：全局线宽（像素）与按数据源的端点圆球缩放
     void setLineWidthPx(float fullPx) { m_lineWidthPx = fullPx; }
@@ -61,11 +69,22 @@ public:
     // 文件/数据源级颜色覆盖：地图右键「设置颜色」改的是该航迹所属文件（数据源）的全部航迹
     void setFileColorOverride(const QString &key, const QColor &color) { m_fileColor[key] = color; ++m_styleVersion; }
 
+    // 航迹着色模式：默认按数据源文件统一配色（兼容 CLAUDE.md 约定），可切换为按航迹批号分色
+    enum class TrackColorMode { ByFile = 0, ByTrack = 1 };
+    void setColorMode(TrackColorMode mode);
+    TrackColorMode colorMode() const { return m_colorMode; }
+    static QColor trackBatchColor(const Track &t);
+
     // 交互：参数为 TrackStore::tracks() 的下标，-1 表示无
     void setHoveredTrack(int index);
     int hoveredTrack() const { return m_hoverTrack; }
     void setIsolatedTrack(int index);       // 单独显示该航迹（不受分组显隐影响）
-    int isolatedTrack() const { return m_isoTrack; }
+    int isolatedTrack() const;
+    void setIsolatedTracks(const QSet<int> &indices);   // 多选隔离对比（空=全部，大小1等价单条隔离）
+    const QSet<int> &isolatedTracks() const { return m_isoTracks; }
+    // 门限沙盒弱化显示：被 mute 的疑假航迹以低透明度暗灰红线绘制；空集合走原高效路径零性能开销
+    void setMutedTracks(const QSet<int> &indices);
+    const QSet<int> &mutedTracks() const { return m_mutedTracks; }
     // 显示集合（RadarView displayTracks）：mask[i] 为 false 的航迹不画也不拾取；空表示全部
     void setTrackMask(const QVector<bool> &mask);
     bool isTrackShown(int index) const { return trackShown(index); }
@@ -134,6 +153,7 @@ private:
     // WGS84 经纬度 + 高度 → 场景坐标（按需做 GCJ 偏移）。
     // 所有顶点/拾取缓存/端点都必须走这里，否则坐标系一换就会出现半套偏移。
     QVector3D scenePos(double lonDeg, double latDeg, double altM) const;
+    const QVector<TrackPoint> &trackPoints(const Track &t) const { return t.pointsForMode(m_radarMode); }
 
     void rebuildStatic();
     void rebuildDynamic();
@@ -152,6 +172,7 @@ private:
     QVector3D m_eye;                     // 相机位置（场景单位），供着色器剔除地球背面
 
     bool m_sceneGcj = false;
+    RadarPointMode m_radarMode = RadarPointMode::Smooth;
     const TrackStore *m_store = nullptr;
     quint64 m_builtVersion = ~quint64(0);
     quint64 m_styleVersion = 0;   // 线宽/圆球等样式变化计数
@@ -212,11 +233,20 @@ private:
     bool m_rangesDirty = true;
     void rebuildDrawRanges();
 
-    // 悬停 / 单独显示：直接复用静态批次里该航迹的那几段，不另外上传
-    int m_hoverTrack = -1, m_isoTrack = -1;
+    // 悬停 / 单独显示 / 多选隔离：直接复用静态批次里该航迹的那几段，不另外上传
+    int m_hoverTrack = -1;
+    QSet<int> m_isoTracks;
+    QSet<int> m_mutedTracks;
+    TrackColorMode m_colorMode = TrackColorMode::ByFile;
     QVector<QVector<Piece>> m_trackPieces;   // 每条航迹在静态批次中的位置
     GroupRange m_hoverHead;                  // 悬停航迹在动态缓冲中的头部段
     int m_hoverDot = -1;                     // 悬停航迹在动态缓冲中的端点序号
+    QVector<int> m_dotTracks;                // m_dotVbo 中每个端点对应的航迹下标（按批号分色用）
+    struct TrackHeadSpan {
+        int track, first, count;
+        TrackHeadSpan(int t = -1, int f = 0, int c = 0) : track(t), first(f), count(c) {}
+    };
+    QVector<TrackHeadSpan> m_headSpans;      // m_headVbo 中每条航迹对应的头部段范围
     bool m_hoverDrawn = false;
 
     mutable QVector<PickTrack> m_pick;

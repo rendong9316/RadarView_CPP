@@ -58,6 +58,8 @@ public:
     explicit AppStatusBar(ReplayController *replay, QWidget *parent = nullptr);
 
     void setViewStatus(double heightKm, double lonDeg, double latDeg, int fps, bool hasCoord = false);
+    void setRadarPolarText(const QString &text, const QString &tooltip, bool visible);
+    QString radarPolarText() const;
     void setSources(const QVector<SourceItem> &items);
     void setTrackCount(int count);
     void setLoading(bool loading, int percent);
@@ -97,6 +99,7 @@ signals:
     void sourceToggled(const QString &key);
     void themeChanged(const QString &id);
     void sourceStripToggleRequested();         // 点「数据源」：展开/收起上方数据源条
+    void stepRequested(int dir);               // 单步步进：-1 上一点 / +1 下一点
 
 protected:
     void paintEvent(QPaintEvent *e) override;
@@ -123,10 +126,13 @@ private:
     QWidget *m_speedBox = nullptr;
     QWidget *m_loadingBox = nullptr;
     statusbar_detail::IconButton *m_play = nullptr;
+    statusbar_detail::IconButton *m_stepPrev = nullptr;
+    statusbar_detail::IconButton *m_stepNext = nullptr;
     statusbar_detail::SeekBar *m_seek = nullptr;
     QLabel *m_time = nullptr;
     statusbar_detail::SpeedSelect *m_speed = nullptr;
     QLineEdit *m_customSpeed = nullptr;
+    statusbar_detail::SpeedSelect *m_trail = nullptr;
     bool m_showCustom = false;
     double m_lastSpeed = -1.0;                  // 上次同步时的倍速，用来判断倍速是否变化
 
@@ -135,6 +141,7 @@ private:
     statusbar_detail::ErrorTag *m_error = nullptr;
     QLabel *m_height = nullptr;
     QLabel *m_lonLat = nullptr;
+    QLabel *m_radarPolar = nullptr;
     QLabel *m_fps = nullptr;
     QPushButton *m_sourceBtn = nullptr;         // 「数据源」入口，替代原来一排按钮
     QVector<SourceItem> m_items;                // 最近一次 setSources 的内容

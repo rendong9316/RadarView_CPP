@@ -24,6 +24,7 @@ const float kLineHalfWidthPx = 1.0f;         // 线宽 2px
 const float kHoverHalfWidthPx = 2.5f;        // 悬停线宽 5px（与 RadarView HOVER_WIDTH 一致）
 const float kHoverDotScale = 1.6f;           // 悬停端点放大倍数
 const QVector4D kHoverColor(1.0f, 0.2f, 0.2f, 1.0f);   // #ff3333
+const QVector4D kMutedColor(0.55f, 0.25f, 0.28f, 0.22f); // 门限沙盒弱化暗红灰
 
 // 线段四边形：每个顶点都带两个端点，着色器在屏幕空间算法线并沿 side 方向展开
 const char *const kLineVs = R"(
@@ -115,7 +116,7 @@ void main()
     if (a <= 0.0)
         discard;
     float ring = clamp(r - (v_r - 1.5), 0.0, 1.0);
-    gl_FragColor = vec4(mix(u_color.rgb, vec3(0.0), ring * 0.85), a);
+    gl_FragColor = vec4(mix(u_color.rgb, vec3(0.0), ring * 0.85), a * u_color.a);
 }
 )";
 
@@ -308,6 +309,21 @@ void TrackLayer::setSceneGcj(bool on)
     m_rangesDirty = true;
 }
 
+void TrackLayer::setRadarPointMode(RadarPointMode mode)
+{
+    if (m_radarMode == mode)
+        return;
+    m_radarMode = mode;
+    ++m_styleVersion;
+    m_pick.clear();
+    m_pickVersion = ~quint64(0);
+    m_rangeVersion = ~quint64(0);
+    m_ptDotsBuiltVersion = ~quint64(0);
+    m_ptDotsDirty = true;
+    m_dynamicDirty = true;
+    m_rangesDirty = true;
+}
+
 void TrackLayer::setStore(const TrackStore *store)
 {
     m_store = store;
@@ -346,6 +362,36 @@ void TrackLayer::setTrailSeconds(double seconds)
     m_dynamicDirty = true;
 }
 
+void TrackLayer::setColorMode(TrackColorMode mode)
+{
+    if (m_colorMode == mode)
+        return;
+    m_colorMode = mode;
+    m_dynamicDirty = true;
+    m_ptDotsDirty = true;
+}
+
+QColor TrackLayer::trackBatchColor(const Track &t)
+{
+    // 确定性黄金角 HSV 分色：避开纯红悬停高亮区（0°±16°），高辨识度且同一批号跨帧颜色稳定
+    quint32 seed = 0;
+    const int dash = t.id.lastIndexOf(QLatin1Char('-'));
+    bool ok = false;
+    if (dash >= 0) {
+        const int batch = t.id.mid(dash + 1).toInt(&ok);
+        if (ok && batch > 0)
+            seed = quint32(batch);
+    }
+    if (!ok)
+        seed = quint32(qHash(t.id));
+    // 映射到 [20°, 340°] 共 320° 色相区间，避开纯红
+    const double frac = std::fmod(double(seed) * 0.6180339887498949, 1.0);
+    const int hue = 20 + int(std::floor(frac * 320.0));
+    const int sat = 200 + int((seed * 37u) % 45u);
+    const int val = 225 + int((seed * 23u) % 30u);
+    return QColor::fromHsv(hue % 360, qBound(180, sat, 245), qBound(210, val, 255));
+}
+
 void TrackLayer::setHoveredTrack(int index)
 {
     if (index == m_hoverTrack)
@@ -356,11 +402,41 @@ void TrackLayer::setHoveredTrack(int index)
 
 void TrackLayer::setIsolatedTrack(int index)
 {
-    if (index == m_isoTrack)
+    QSet<int> next;
+    if (index >= 0)
+        next.insert(index);
+    setIsolatedTracks(next);
+}
+
+int TrackLayer::isolatedTrack() const
+{
+    return m_isoTracks.size() == 1 ? *m_isoTracks.constBegin() : -1;
+}
+
+void TrackLayer::setIsolatedTracks(const QSet<int> &indices)
+{
+    QSet<int> clean;
+    for (int idx : indices)
+        if (idx >= 0)
+            clean.insert(idx);
+    if (clean == m_isoTracks)
         return;
-    m_isoTrack = index;
+    m_isoTracks = clean;
     m_dynamicDirty = true;
     m_ptDotsDirty = true;
+}
+
+void TrackLayer::setMutedTracks(const QSet<int> &indices)
+{
+    QSet<int> clean;
+    for (int idx : indices)
+        if (idx >= 0)
+            clean.insert(idx);
+    if (clean == m_mutedTracks)
+        return;
+    m_mutedTracks = clean;
+    m_rangesDirty = true;
+    m_dynamicDirty = true;
 }
 
 void TrackLayer::setTrackMask(const QVector<bool> &mask)
@@ -372,20 +448,23 @@ void TrackLayer::setTrackMask(const QVector<bool> &mask)
     m_dynamicDirty = true;
 }
 
-// 每组：全部显示时直接画整批；否则把要显示的航迹片段按批次合并成尽量少的绘制调用
+// 每组：全部显示且无 mute 航迹时直接画整批；否则把要正常显示的航迹片段按批次合并成尽量少的绘制调用
 void TrackLayer::rebuildDrawRanges()
 {
     m_rangesDirty = false;
     m_groupFull = QVector<bool>(m_groups.size(), true);
     m_groupPieces = QVector<QVector<Piece>>(m_groups.size());
-    if (m_mask.isEmpty())
+    if (m_mask.isEmpty() && m_mutedTracks.isEmpty())
         return;
-    for (int i = 0; i < m_trackGroup.size(); ++i)
-        if (i >= m_mask.size() || !m_mask[i])
+    for (int i = 0; i < m_trackGroup.size(); ++i) {
+        const bool maskedOut = !m_mask.isEmpty() && (i >= m_mask.size() || !m_mask[i]);
+        if (maskedOut || m_mutedTracks.contains(i))
             m_groupFull[m_trackGroup[i]] = false;
+    }
     for (int i = 0; i < m_trackGroup.size(); ++i) {
         const int g = m_trackGroup[i];
-        if (m_groupFull[g] || i >= m_mask.size() || !m_mask[i])
+        const bool maskedOut = !m_mask.isEmpty() && (i >= m_mask.size() || !m_mask[i]);
+        if (m_groupFull[g] || maskedOut || m_mutedTracks.contains(i))
             continue;
         QVector<Piece> &out = m_groupPieces[g];
         for (const Piece &p : qAsConst(m_trackPieces[i])) {
@@ -405,15 +484,15 @@ int TrackLayer::groupIndex(const QString &key) const
     return -1;
 }
 
-// 单独显示时只显示那一条（不管它所在的组是否隐藏），否则按组显隐
+// 单独显示 / 多选隔离时只显示集合内的航迹（不管它所在的组是否隐藏），否则按组显隐
 bool TrackLayer::trackShown(int index) const
 {
     if (index < 0 || index >= m_trackGroup.size())
         return false;
     if (!m_mask.isEmpty() && (index >= m_mask.size() || !m_mask[index]))
         return false;
-    if (m_isoTrack >= 0)
-        return index == m_isoTrack;
+    if (!m_isoTracks.isEmpty())
+        return m_isoTracks.contains(index);
     return m_groups[m_trackGroup[index]].visible;
 }
 
@@ -435,8 +514,18 @@ void TrackLayer::rebuildStatic()
     m_trackPieces = QVector<QVector<Piece>>(tracks.size());
     if (m_hoverTrack >= tracks.size())
         m_hoverTrack = -1;
-    if (m_isoTrack >= tracks.size())
-        m_isoTrack = -1;
+    for (auto it = m_isoTracks.begin(); it != m_isoTracks.end();) {
+        if (*it < 0 || *it >= tracks.size())
+            it = m_isoTracks.erase(it);
+        else
+            ++it;
+    }
+    for (auto it = m_mutedTracks.begin(); it != m_mutedTracks.end();) {
+        if (*it < 0 || *it >= tracks.size())
+            it = m_mutedTracks.erase(it);
+        else
+            ++it;
+    }
 
     QVector<QVector<int>> members;
     for (int i = 0; i < tracks.size(); ++i) {
@@ -492,7 +581,7 @@ void TrackLayer::rebuildStatic()
         for (int ti : qAsConst(members[group])) {
             curTrack = ti;
             pieceFirst = quads;
-            const QVector<TrackPoint> &pts = tracks[ti].points;
+            const QVector<TrackPoint> &pts = trackPoints(tracks[ti]);
             for (int j = 1; j < pts.size(); ++j) {
                 const TrackPoint &a = pts[j - 1], &b = pts[j];
                 if (a.lat == b.lat && a.lon == b.lon)
@@ -542,7 +631,11 @@ void TrackLayer::ensureRanges() const
     m_lo = QVector<int>(tracks.size(), 0);
     m_hi = QVector<int>(tracks.size(), 0);
     for (int i = 0; i < tracks.size(); ++i) {
-        const QVector<TrackPoint> &pts = tracks[i].points;
+        const QVector<TrackPoint> &pts = trackPoints(tracks[i]);
+        if (pts.isEmpty()) {
+            m_hi[i] = -1;
+            continue;
+        }
         if (!m_filterOn) {
             m_hi[i] = pts.size() - 1;
             continue;
@@ -587,14 +680,14 @@ void TrackLayer::rebuildPointDots()
         DotTrack d;
         d.track = ti;
         d.first = v.size() / (4 * kDotStride);
-        const QVector<TrackPoint> &pts = tracks[ti].points;
+        const QVector<TrackPoint> &pts = trackPoints(tracks[ti]);
         for (int k = m_lo[ti]; k <= m_hi[ti]; ++k) {
             pushDot(v, scenePos(pts[k].lon, pts[k].lat, kAltitudeM));
             d.t.append(pts[k].t);
             d.pos.append(scenePos(pts[k].lon, pts[k].lat, kAltitudeM));
         }
         d.count = d.t.size();
-        d.color = m_groups[m_trackGroup[ti]].color;
+        d.color = trackColor(ti);
         m_ptDots.append(d);
     }
     m_gl->glBindBuffer(GL_ARRAY_BUFFER, m_ptDotVbo);
@@ -619,6 +712,8 @@ void TrackLayer::rebuildDynamic()
     QVector<float> heads, dots;
     m_headRanges = QVector<GroupRange>(m_groups.size());
     m_dotRanges = QVector<GroupRange>(m_groups.size());
+    m_dotTracks.clear();
+    m_headSpans.clear();
     m_hoverHead = GroupRange();
     m_hoverDot = -1;
     m_visibleTracks = 0;
@@ -631,7 +726,9 @@ void TrackLayer::rebuildDynamic()
         for (int i = 0; i < tracks.size(); ++i) {
             if (m_trackGroup[i] != g || !trackShown(i) || m_lo[i] > m_hi[i])
                 continue;
-            const QVector<TrackPoint> &pts = tracks[i].points;
+            const QVector<TrackPoint> &pts = trackPoints(tracks[i]);
+            if (pts.isEmpty())
+                continue;
             double lon = 0.0, lat = 0.0;
             int last = 0;
             if (!m_replay) {
@@ -647,12 +744,16 @@ void TrackLayer::rebuildDynamic()
                     forEachPiece(a.lon, a.lat, lon, lat, [&](const QVector3D &p0, const QVector3D &p1) {
                         pushQuad(heads, p0, p1, nowRel, t0);
                     }, m_sceneGcj);
+                const int headCount = heads.size() / (4 * kLineStride) - headFirst;
+                if (headCount > 0)
+                    m_headSpans.append(TrackHeadSpan{i, headFirst, headCount});
                 if (i == m_hoverTrack)
-                    m_hoverHead = GroupRange{headFirst, heads.size() / (4 * kLineStride) - headFirst};
+                    m_hoverHead = GroupRange{headFirst, headCount};
             }
             if (i == m_hoverTrack)
                 m_hoverDot = dots.size() / (4 * kDotStride);
             pushDot(dots, scenePos(lon, lat, kAltitudeM));
+            m_dotTracks.append(i);
             m_endpoints.append(EndPoint(i, lon, lat));
             ++m_visibleTracks;
         }
@@ -725,6 +826,11 @@ void TrackLayer::draw(const QMatrix4x4 &mvp, const QSize &viewportPx, float dpr)
         const Group &grp = m_groups[g];
         return QVector4D(float(grp.color.redF()), float(grp.color.greenF()), float(grp.color.blueF()), grp.alpha);
     };
+    auto trackColorVec = [this](int ti) {
+        const QColor c = trackColor(ti);
+        const float alpha = (ti >= 0 && ti < m_trackGroup.size()) ? m_groups[m_trackGroup[ti]].alpha : 0.88f;
+        return QVector4D(float(c.redF()), float(c.greenF()), float(c.blueF()), alpha);
+    };
     // 某条航迹的静态线段：属性指针移到它在批次里的起点，共用同一份索引
     auto drawTrackPieces = [&](int ti) {
         for (const Piece &p : m_trackPieces[ti]) {
@@ -733,12 +839,52 @@ void TrackLayer::draw(const QMatrix4x4 &mvp, const QSize &viewportPx, float dpr)
             gl->glDrawElements(GL_TRIANGLES, p.count * 6, GL_UNSIGNED_SHORT, nullptr);
         }
     };
-    if (m_isoTrack >= 0) {
-        if (trackShown(m_isoTrack)) {
-            m_lineProg->setUniformValue(m_uLineColor, groupColor(m_trackGroup[m_isoTrack]));
-            drawTrackPieces(m_isoTrack);
+    const float mutedHw = qMax(0.75f * dpr, hw * 0.7f);
+    if (!m_isoTracks.isEmpty()) {
+        if (!m_mutedTracks.isEmpty()) {
+            m_lineProg->setUniformValue(m_uLineHalfWidth, QVector2D(mutedHw, mutedHw + 1.0f));
+            m_lineProg->setUniformValue(m_uLineColor, kMutedColor);
+            for (int ti : qAsConst(m_isoTracks)) {
+                if (!trackShown(ti) || !m_mutedTracks.contains(ti))
+                    continue;
+                drawTrackPieces(ti);
+            }
+            m_lineProg->setUniformValue(m_uLineHalfWidth, QVector2D(hw, hw + 1.0f));
+        }
+        for (int ti : qAsConst(m_isoTracks)) {
+            if (!trackShown(ti) || m_mutedTracks.contains(ti))
+                continue;
+            m_lineProg->setUniformValue(m_uLineColor, trackColorVec(ti));
+            drawTrackPieces(ti);
+        }
+    } else if (m_colorMode == TrackColorMode::ByTrack) {
+        if (!m_mutedTracks.isEmpty()) {
+            m_lineProg->setUniformValue(m_uLineHalfWidth, QVector2D(mutedHw, mutedHw + 1.0f));
+            m_lineProg->setUniformValue(m_uLineColor, kMutedColor);
+            for (int ti : qAsConst(m_mutedTracks)) {
+                if (!trackShown(ti) || m_trackPieces[ti].isEmpty())
+                    continue;
+                drawTrackPieces(ti);
+            }
+            m_lineProg->setUniformValue(m_uLineHalfWidth, QVector2D(hw, hw + 1.0f));
+        }
+        for (int ti = 0; ti < m_trackGroup.size(); ++ti) {
+            if (!trackShown(ti) || m_trackPieces[ti].isEmpty() || m_mutedTracks.contains(ti))
+                continue;
+            m_lineProg->setUniformValue(m_uLineColor, trackColorVec(ti));
+            drawTrackPieces(ti);
         }
     } else {
+        if (!m_mutedTracks.isEmpty()) {
+            m_lineProg->setUniformValue(m_uLineHalfWidth, QVector2D(mutedHw, mutedHw + 1.0f));
+            m_lineProg->setUniformValue(m_uLineColor, kMutedColor);
+            for (int ti : qAsConst(m_mutedTracks)) {
+                if (!trackShown(ti) || m_trackPieces[ti].isEmpty())
+                    continue;
+                drawTrackPieces(ti);
+            }
+            m_lineProg->setUniformValue(m_uLineHalfWidth, QVector2D(hw, hw + 1.0f));
+        }
         for (const Batch &b : qAsConst(m_batches)) {
             if (!m_groups[b.group].visible || !m_groupFull[b.group])
                 continue;
@@ -779,8 +925,20 @@ void TrackLayer::draw(const QMatrix4x4 &mvp, const QSize &viewportPx, float dpr)
     };
     if (m_replay) {
         m_lineProg->setUniformValue(m_uLineWindow, allTime);
-        drawRanges(m_headVbo, m_headRanges, kLineStride, setLineAttribs,
-                   [&](int g) { m_lineProg->setUniformValue(m_uLineColor, groupColor(g)); });
+        if (m_colorMode == TrackColorMode::ByTrack || !m_mutedTracks.isEmpty()) {
+            gl->glBindBuffer(GL_ARRAY_BUFFER, m_headVbo);
+            for (const TrackHeadSpan &sp : qAsConst(m_headSpans)) {
+                const bool muted = m_mutedTracks.contains(sp.track);
+                const float useHw = muted ? mutedHw : hw;
+                m_lineProg->setUniformValue(m_uLineHalfWidth, QVector2D(useHw, useHw + 1.0f));
+                m_lineProg->setUniformValue(m_uLineColor, muted ? kMutedColor : trackColorVec(sp.track));
+                drawRange(GroupRange{sp.first, sp.count}, kLineStride, setLineAttribs);
+            }
+            m_lineProg->setUniformValue(m_uLineHalfWidth, QVector2D(hw, hw + 1.0f));
+        } else {
+            drawRanges(m_headVbo, m_headRanges, kLineStride, setLineAttribs,
+                       [&](int g) { m_lineProg->setUniformValue(m_uLineColor, groupColor(g)); });
+        }
     }
     // 悬停：同一条航迹用红色宽线再画一遍，压在其他航迹上面
     if (hover) {
@@ -811,11 +969,28 @@ void TrackLayer::draw(const QMatrix4x4 &mvp, const QSize &viewportPx, float dpr)
         gl->glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<const void *>(off));
         gl->glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<const void *>(off + 3 * sizeof(float)));
     };
-    drawRanges(m_dotVbo, m_dotRanges, kDotStride, setDotAttribs,
-               [&](int g) {
-                   m_dotProg->setUniformValue(m_uDotColor, QVector4D(groupColor(g).toVector3D(), 1.0f));
-                   m_dotProg->setUniformValue(m_uDotRadius, m_groups[g].radiusPx * dpr);
-               });
+    if (m_colorMode == TrackColorMode::ByTrack || !m_mutedTracks.isEmpty()) {
+        gl->glBindBuffer(GL_ARRAY_BUFFER, m_dotVbo);
+        for (int dIdx = 0; dIdx < m_dotTracks.size(); ++dIdx) {
+            const int ti = m_dotTracks[dIdx];
+            const bool muted = m_mutedTracks.contains(ti);
+            if (muted) {
+                m_dotProg->setUniformValue(m_uDotColor, QVector4D(kMutedColor.toVector3D(), 0.28f));
+                m_dotProg->setUniformValue(m_uDotRadius, m_groups[m_trackGroup[ti]].radiusPx * 0.65f * dpr);
+            } else {
+                const QColor c = trackColor(ti);
+                m_dotProg->setUniformValue(m_uDotColor, QVector4D(float(c.redF()), float(c.greenF()), float(c.blueF()), 1.0f));
+                m_dotProg->setUniformValue(m_uDotRadius, m_groups[m_trackGroup[ti]].radiusPx * dpr);
+            }
+            drawRange(GroupRange{dIdx, 1}, kDotStride, setDotAttribs);
+        }
+    } else {
+        drawRanges(m_dotVbo, m_dotRanges, kDotStride, setDotAttribs,
+                   [&](int g) {
+                       m_dotProg->setUniformValue(m_uDotColor, QVector4D(groupColor(g).toVector3D(), 1.0f));
+                       m_dotProg->setUniformValue(m_uDotRadius, m_groups[g].radiusPx * dpr);
+                   });
+    }
     if (hover && m_hoverDot >= 0) {
         m_dotProg->setUniformValue(m_uDotColor, kHoverColor);
         m_dotProg->setUniformValue(m_uDotRadius, m_groups[m_trackGroup[m_hoverTrack]].radiusPx * kHoverDotScale * dpr);
@@ -861,7 +1036,9 @@ void TrackLayer::ensurePickCache() const
     const QVector<Track> &tracks = m_store->tracks();
     m_pick = QVector<PickTrack>(tracks.size());
     for (int i = 0; i < tracks.size(); ++i) {
-        const QVector<TrackPoint> &pts = tracks[i].points;
+        const QVector<TrackPoint> &pts = trackPoints(tracks[i]);
+        if (pts.isEmpty())
+            continue;
         PickTrack &pk = m_pick[i];
         pk.pos.reserve(pts.size());
         pk.t.reserve(pts.size());
@@ -935,6 +1112,8 @@ int TrackLayer::pick(const QMatrix4x4 &mvp, const QVector3D &eye, const QSizeF &
         if (!trackShown(i))
             continue;
         const PickTrack &pk = m_pick[i];
+        if (pk.pos.isEmpty())
+            continue;
         const QVector3D c = (pk.bmin + pk.bmax) * 0.5f;
         const float rad = (pk.bmax - pk.bmin).length() * 0.5f + 1e-4f;
         bool outside = false;
@@ -967,8 +1146,8 @@ int TrackLayer::pick(const QMatrix4x4 &mvp, const QVector3D &eye, const QSizeF &
         }
 
         // 端点（回放时为插值位置）和回放头部段；端点按圆点半径算命中
-        const QVector<TrackPoint> &pts = tracks[i].points;
-        if (m_lo[i] > m_hi[i])
+        const QVector<TrackPoint> &pts = trackPoints(tracks[i]);
+        if (pts.isEmpty() || m_lo[i] > m_hi[i])
             continue;
         double lon = pts[m_hi[i]].lon, lat = pts[m_hi[i]].lat;
         int last = m_hi[i];
@@ -1001,7 +1180,7 @@ bool TrackLayer::isTrackShownIgnoringGroups(int index) const
         return false;
     if (!m_mask.isEmpty() && (index >= m_mask.size() || !m_mask[index]))
         return false;
-    return m_isoTrack < 0 || index == m_isoTrack;
+    return m_isoTracks.isEmpty() || m_isoTracks.contains(index);
 }
 
 int TrackLayer::pointDotCount() const
@@ -1011,7 +1190,11 @@ int TrackLayer::pointDotCount() const
 
 QColor TrackLayer::trackColor(int index) const
 {
-    if (index < 0 || index >= m_trackGroup.size())
+    if (!m_store || index < 0 || index >= m_store->size())
+        return QColor(Qt::white);
+    if (m_colorMode == TrackColorMode::ByTrack)
+        return trackBatchColor(m_store->tracks()[index]);
+    if (index >= m_trackGroup.size())
         return QColor(Qt::white);
     return m_groups[m_trackGroup[index]].color;
 }

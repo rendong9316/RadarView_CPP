@@ -60,18 +60,17 @@ QFont monoFont(int px)
 
 StatusTheme themeById(const QString &id)
 {
-    StatusTheme t;
-    if (id == QLatin1String("light")) {
-        t = StatusTheme{ id, QColor("#005fb8"), QColor("#ffffff"), QColor("#004c9a"),
-                         QColor("#ececec"), QColor("#005fb8"), QColor("#e51400") };
-    } else if (id == QLatin1String("hc")) {
-        t = StatusTheme{ id, QColor("#000000"), QColor("#ffffff"), QColor("#6fc3df"),
-                         QColor("#111111"), QColor("#1aebff"), QColor("#f44747") };
-    } else {
-        t = StatusTheme{ QStringLiteral("dark"), QColor("#1f2330"), QColor("#e0e0e0"), QColor("#2d3240"),
-                         QColor("#2d2d2d"), QColor("#007acc"), QColor("#f44747") };
-    }
-    return t;
+    Theme::instance()->setId(id);
+    Theme *th = Theme::instance();
+    return StatusTheme{
+        th->id(),
+        th->color(QStringLiteral("statusbar-bg")),
+        th->color(QStringLiteral("statusbar-fg")),
+        th->color(QStringLiteral("statusbar-border")),
+        th->color(QStringLiteral("border-primary")),
+        th->color(QStringLiteral("accent-primary")),
+        th->color(QStringLiteral("error")),
+    };
 }
 
 QColor withAlpha(QColor c, double a)
@@ -138,7 +137,7 @@ QString formatReplayRange(qint64 currentMs, qint64 endMs)
 namespace {
 
 // lucide 图标（viewBox 24×24、线宽 2、圆角端点），用 QPainter 画，不依赖 QtSvg
-enum class Icon { Play, Pause, Moon, Sun, Contrast, Alert };
+enum class Icon { Play, Pause, StepPrev, StepNext, Moon, Sun, Contrast, Alert };
 
 void drawIcon(QPainter &p, Icon icon, const QRectF &box, const QColor &color)
 {
@@ -159,6 +158,18 @@ void drawIcon(QPainter &p, Icon icon, const QRectF &box, const QColor &color)
         p.drawRoundedRect(QRectF(14, 4, 4, 16), 1, 1);
         p.drawRoundedRect(QRectF(6, 4, 4, 16), 1, 1);
         break;
+    case Icon::StepPrev: {
+        p.drawLine(QPointF(6, 5), QPointF(6, 19));
+        const QPointF tri[3] = { QPointF(18, 5), QPointF(10, 12), QPointF(18, 19) };
+        p.drawPolygon(tri, 3);
+        break;
+    }
+    case Icon::StepNext: {
+        const QPointF tri[3] = { QPointF(6, 5), QPointF(14, 12), QPointF(6, 19) };
+        p.drawPolygon(tri, 3);
+        p.drawLine(QPointF(18, 5), QPointF(18, 19));
+        break;
+    }
     case Icon::Moon: {
         // M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z：半径 9 的圆减去以 (16.5,7.5) 为心、过 (12,3)(21,12) 的圆
         QPainterPath outer, cut;
@@ -225,8 +236,8 @@ protected:
         p.setRenderHint(QPainter::Antialiasing);
         if (isEnabled() && underMouse()) {
             p.setPen(Qt::NoPen);
-            p.setBrush(QColor(255, 255, 255, 38));
-            p.drawRoundedRect(rect(), 3, 3);
+            p.setBrush(withAlpha(m_color, 0.14));
+            p.drawRoundedRect(rect(), 4, 4);
         }
         p.setOpacity(isEnabled() ? 1.0 : 0.4);
         const double ic = ui::sz(14);
@@ -289,10 +300,10 @@ protected:
         }
         if (isEnabled() && (underMouse() || m_dragging)) {
             const QPointF c(x, height() / 2.0);
-            p.setBrush(QColor(0, 0, 0, 60));               // box-shadow: 0 0 4px rgba(0,0,0,0.4)
+            p.setBrush(withAlpha(m_fg, 0.20));
             p.drawEllipse(c, double(ui::sz(8)), double(ui::sz(8)));
             p.setBrush(m_fg);
-            p.setPen(QPen(QColor(255, 255, 255, 230), 2.0));
+            p.setPen(QPen(themeColor("statusbar-bg"), 1.5));
             p.drawEllipse(c, double(ui::sz(5)), double(ui::sz(5)));
         }
     }
@@ -366,9 +377,9 @@ protected:
         QPainter p(this);
         p.setRenderHint(QPainter::Antialiasing);
         const QRectF r = QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5);
-        p.setPen(QPen(QColor(255, 255, 255, 38), 1.0));
-        p.setBrush(QColor(255, 255, 255, 20));
-        p.drawRoundedRect(r, 2, 2);
+        p.setPen(QPen(withAlpha(m_fg, 0.22), 1.0));
+        p.setBrush(withAlpha(m_fg, 0.08));
+        p.drawRoundedRect(r, 3, 3);
         p.setPen(m_fg);
         p.setFont(font());
         const QRect textRect = rect().adjusted(ui::sz(3), 0, -ui::sz(11), 0);
@@ -409,7 +420,7 @@ protected:
         QPainter p(this);
         p.setRenderHint(QPainter::Antialiasing);
         const QRectF r = QRectF(rect()).adjusted(1, 1, -1, -1);
-        p.setPen(QPen(QColor(255, 255, 255, 51), 2.0));
+        p.setPen(QPen(withAlpha(themeColor("statusbar-fg"), 0.22), 2.0));
         p.drawEllipse(r);
         p.setPen(QPen(m_color, 2.0, Qt::SolidLine, Qt::FlatCap));
         // border-top 着色的圆：45°~135° 那一段，整体按 m_angle 顺时针旋转
@@ -533,6 +544,12 @@ AppStatusBar::AppStatusBar(ReplayController *replay, QWidget *parent)
     ui::bindSpacing(left, kGap);
     m_play = new IconButton(Icon::Play, kBarHeight, m_left);
     left->addWidget(m_play);
+    m_stepPrev = new IconButton(Icon::StepPrev, 20, m_left);
+    m_stepPrev->setToolTip(QStringLiteral("上一采样时刻（←；Shift+← 回退 10 秒）"));
+    left->addWidget(m_stepPrev);
+    m_stepNext = new IconButton(Icon::StepNext, 20, m_left);
+    m_stepNext->setToolTip(QStringLiteral("下一采样时刻（→；Shift+→ 前进 10 秒）"));
+    left->addWidget(m_stepNext);
     m_seek = new SeekBar(m_left);
     left->addWidget(m_seek, 1);
     m_time = new QLabel(m_left);
@@ -559,6 +576,16 @@ AppStatusBar::AppStatusBar(ReplayController *replay, QWidget *parent)
     m_customSpeed->setValidator(val);
     speedLay->addWidget(m_customSpeed);
     left->addWidget(speedBox);
+    m_trail = new SpeedSelect(m_left);
+    m_trail->setObjectName(QStringLiteral("trailSelect"));
+    m_trail->setToolTip(QStringLiteral("回放尾迹保留时长（全量表示保留全部历史航迹）"));
+    m_trail->addItem(QStringLiteral("尾迹全量"), 0);
+    m_trail->addItem(QStringLiteral("尾迹30s"), 30);
+    m_trail->addItem(QStringLiteral("尾迹60s"), 60);
+    m_trail->addItem(QStringLiteral("尾迹2m"), 120);
+    m_trail->addItem(QStringLiteral("尾迹5m"), 300);
+    m_trail->addItem(QStringLiteral("尾迹10m"), 600);
+    left->addWidget(m_trail);
     left->addStretch(0);
 
     // ---- 右：信息 ----
@@ -586,8 +613,11 @@ AppStatusBar::AppStatusBar(ReplayController *replay, QWidget *parent)
     right->addWidget(m_error);
     m_height = new QLabel(m_right);
     m_lonLat = new QLabel(m_right);
+    m_radarPolar = new QLabel(m_right);
+    m_radarPolar->setObjectName(QStringLiteral("radarPolarLabel"));
+    m_radarPolar->hide();
     m_fps = new QLabel(m_right);
-    for (QLabel *l : { m_height, m_lonLat, m_fps }) {
+    for (QLabel *l : { m_height, m_lonLat, m_radarPolar, m_fps }) {
         l->setFont(monoFont(kFontPx()));
         right->addWidget(l);
     }
@@ -612,7 +642,13 @@ AppStatusBar::AppStatusBar(ReplayController *replay, QWidget *parent)
 
     // ---- 交互 ----
     connect(m_play, &QAbstractButton::clicked, m_ctrl, &ReplayController::togglePlay);
+    connect(m_stepPrev, &QAbstractButton::clicked, this, [this]() { emit stepRequested(-1); });
+    connect(m_stepNext, &QAbstractButton::clicked, this, [this]() { emit stepRequested(+1); });
     m_seek->onSeek = [this](double f) { m_ctrl->seek(f); };
+    connect(m_trail, QOverload<int>::of(&QComboBox::activated), this, [this](int i) {
+        const double sec = m_trail->itemData(i).toDouble();
+        m_ctrl->setTrailSeconds(sec);
+    });
     connect(m_speed, QOverload<int>::of(&QComboBox::activated), this, [this](int i) {
         const int v = m_speed->itemData(i).toInt();
         if (v <= 0) {                     // 「自定义...」：显示输入框并聚焦，倍速不变
@@ -645,13 +681,15 @@ AppStatusBar::AppStatusBar(ReplayController *replay, QWidget *parent)
         setFont(uiFont(kFontPx()));
         m_time->setFont(monoFont(kFontPx()));
         m_customSpeed->setFont(monoFont(kSmallFontPx()));
-        for (QLabel *l : { m_height, m_lonLat, m_fps, m_count })
+        for (QLabel *l : { m_height, m_lonLat, m_radarPolar, m_fps, m_count })
             l->setFont(monoFont(kFontPx()));
         m_speed->setFont(monoFont(kSmallFontPx()));
+        m_trail->setFont(monoFont(kSmallFontPx()));
         m_error->setFont(uiFont(kFontPx()));
         m_sourceBtn->setFont(uiFont(kFontPx()));
         m_sourceBtn->updateGeometry();
         m_speed->updateGeometry();
+        m_trail->updateGeometry();
         applyTheme();
         syncState();
         QTimer::singleShot(0, this, &AppStatusBar::updateSeekWidth);
@@ -675,12 +713,31 @@ AppStatusBar::AppStatusBar(ReplayController *replay, QWidget *parent)
 void AppStatusBar::syncState()
 {
     const bool hasData = m_ctrl->end() > m_ctrl->start();
+    const bool showExtras = hasData && width() >= 820;
     m_play->setEnabled(hasData);
     m_play->setIcon(m_ctrl->isPlaying() ? Icon::Pause : Icon::Play);
     m_play->setToolTip(m_ctrl->isPlaying() ? QStringLiteral("暂停") : QStringLiteral("播放"));
+    m_stepPrev->setEnabled(hasData);
+    m_stepNext->setEnabled(hasData);
+    m_stepPrev->setVisible(showExtras);
+    m_stepNext->setVisible(showExtras);
     m_seek->setEnabled(hasData);
     m_time->setVisible(hasData);
     m_speedBox->setVisible(hasData);
+    m_trail->setVisible(showExtras);
+    {
+        const double tr = m_ctrl->trailSeconds();
+        int best = 0;
+        double bestDiff = 1e18;
+        for (int i = 0; i < m_trail->count(); ++i) {
+            const double d = std::fabs(m_trail->itemData(i).toDouble() - tr);
+            if (d < bestDiff) {
+                bestDiff = d;
+                best = i;
+            }
+        }
+        m_trail->setCurrentIndex(best);
+    }
 
     // 倍速：在预设里且没点「自定义...」就选中预设，否则选「自定义...」并显示输入框
     const double speed = m_ctrl->speed();
@@ -748,6 +805,25 @@ void AppStatusBar::setViewStatus(double heightKm, double lonDeg, double latDeg, 
     }
 }
 
+void AppStatusBar::setRadarPolarText(const QString &text, const QString &tooltip, bool visible)
+{
+    if (!m_radarPolar)
+        return;
+    if (m_radarPolar->isVisible() != visible)
+        m_radarPolar->setVisible(visible);
+    if (visible) {
+        if (m_radarPolar->text() != text)
+            m_radarPolar->setText(text);
+        if (m_radarPolar->toolTip() != tooltip)
+            m_radarPolar->setToolTip(tooltip);
+    }
+}
+
+QString AppStatusBar::radarPolarText() const
+{
+    return (m_radarPolar && m_radarPolar->isVisible()) ? m_radarPolar->text() : QString();
+}
+
 void AppStatusBar::setSources(const QVector<SourceItem> &items)
 {
     m_items = items;
@@ -776,14 +852,17 @@ void AppStatusBar::updateSourceBtnStyle()
     if (!m_sourceBtn)
         return;
     const QString fg = m_theme.fg.name();
-    // 展开时用「半透明白底 + 描边」高亮：深色/浅色/高对比三套主题下都看得清
+    const QString bgOpen = cssColor(withAlpha(m_theme.accent, 0.18));
+    const QString bdOpen = cssColor(withAlpha(m_theme.accent, 0.55));
+    const QString hov = cssColor(withAlpha(m_theme.fg, 0.14));
     m_sourceBtn->setStyleSheet(
-        QStringLiteral("QPushButton { background: %1; color: %2; border: 1px solid %3;"
-                       " border-radius: 3px; padding: 0px 6px; }"
-                       "QPushButton:hover { background: rgba(255,255,255,0.28); }")
-            .arg(m_stripOpen ? QStringLiteral("rgba(255,255,255,0.24)") : QStringLiteral("transparent"),
-                 fg,
-                 m_stripOpen ? QStringLiteral("rgba(255,255,255,0.45)") : QStringLiteral("transparent")));
+        Theme::scalePx(QStringLiteral("QPushButton { background: %1; color: %2; border: 1px solid %3;"
+                                      " border-radius: 3px; padding: 0px 6px; }"
+                                      "QPushButton:hover { background: %4; }")
+                           .arg(m_stripOpen ? bgOpen : QStringLiteral("transparent"),
+                                m_stripOpen ? m_theme.accent.name() : fg,
+                                m_stripOpen ? bdOpen : QStringLiteral("transparent"),
+                                hov)));
 }
 
 void AppStatusBar::setTrackCount(int count)
@@ -853,19 +932,25 @@ void AppStatusBar::setLabelColor(QLabel *label, double opacity)
 void AppStatusBar::applyTheme()
 {
     m_play->setColor(m_theme.fg);
+    m_stepPrev->setColor(m_theme.fg);
+    m_stepNext->setColor(m_theme.fg);
     m_themeBtn->setColor(m_theme.fg);
     m_themeBtn->setIcon(m_theme.id == QLatin1String("dark") ? Icon::Moon
                         : m_theme.id == QLatin1String("light") ? Icon::Sun : Icon::Contrast);
-    m_seek->setColors(m_theme.fg, m_theme.track);
+    m_seek->setColors(m_theme.accent, m_theme.track);
     m_speed->setColors(m_theme.fg, m_theme.bg);
-    m_speed->view()->setStyleSheet(QStringLiteral("QAbstractItemView { background: %1; color: %2;"
-                                                  " selection-background-color: %3; selection-color: %2; }")
-                                       .arg(m_theme.bg.name(), m_theme.fg.name(), cssColor(withAlpha(m_theme.fg, 0.2))));
-    m_customSpeed->setStyleSheet(Theme::scalePx(QStringLiteral("QLineEdit { padding: 0px 4px; background: rgba(255,255,255,0.08);"
-                                                " border: 1px solid rgba(255,255,255,0.15); border-radius: 2px; color: %1; }")
-                                     .arg(m_theme.fg.name())));
+    m_trail->setColors(m_theme.fg, m_theme.bg);
+    const QString dropQss = Theme::instance()->qss(QStringLiteral(
+        "QAbstractItemView { background: var(--dropdown-bg); color: var(--dropdown-fg);"
+        " border: 1px solid var(--border-primary); selection-background-color: var(--dropdown-hover);"
+        " selection-color: var(--text-primary); }"));
+    m_speed->view()->setStyleSheet(dropQss);
+    m_trail->view()->setStyleSheet(dropQss);
+    m_customSpeed->setStyleSheet(Theme::scalePx(QStringLiteral(
+        "QLineEdit { padding: 0px 4px; background: %1; border: 1px solid %2; border-radius: 3px; color: %3; }")
+        .arg(cssColor(withAlpha(m_theme.fg, 0.08)), cssColor(withAlpha(m_theme.fg, 0.22)), m_theme.fg.name())));
     setLabelColor(m_time, 1.0);
-    for (QLabel *l : { m_height, m_lonLat, m_fps })
+    for (QLabel *l : { m_height, m_lonLat, m_radarPolar, m_fps })
         setLabelColor(l, 0.85);
     setLabelColor(m_count, 0.8);
     QPalette pal = m_loading->palette();
@@ -890,6 +975,11 @@ void AppStatusBar::paintEvent(QPaintEvent *)
 void AppStatusBar::resizeEvent(QResizeEvent *e)
 {
     QWidget::resizeEvent(e);
+    const bool hasData = m_ctrl && m_ctrl->end() > m_ctrl->start();
+    const bool showExtras = hasData && width() >= 820;
+    if (m_stepPrev) m_stepPrev->setVisible(showExtras);
+    if (m_stepNext) m_stepNext->setVisible(showExtras);
+    if (m_trail) m_trail->setVisible(showExtras);
     updateSeekWidth();
 }
 
@@ -983,8 +1073,8 @@ bool AppStatusBar::checkLayout(QString *report) const
 {
     // 依次检查左、右两侧可见项：都在状态栏垂直范围内、从左到右排列、互不重叠
     QList<QWidget *> items;
-    items << m_play << m_seek << m_time << m_speed << m_customSpeed;
-    items << m_loadingBox << m_error << m_height << m_lonLat << m_fps;
+    items << m_play << m_stepPrev << m_stepNext << m_seek << m_time << m_speed << m_customSpeed << m_trail;
+    items << m_loadingBox << m_error << m_height << m_lonLat << m_radarPolar << m_fps;
     items << m_sourceBtn << m_count << m_themeBtn;
 
     QStringList parts;
