@@ -253,7 +253,6 @@ bool TrackLayer::initialize(QOpenGLFunctions *gl)
 
     m_gl->glGenBuffers(1, &m_headVbo);
     m_gl->glGenBuffers(1, &m_dotVbo);
-    m_gl->glGenBuffers(1, &m_ptDotVbo);
     m_builtVersion = ~quint64(0);
     m_dynamicDirty = true;
     m_ptDotsDirty = true;
@@ -264,23 +263,55 @@ void TrackLayer::cleanup()
 {
     if (!m_gl)
         return;
-    releaseBatches();
-    GLuint bufs[4] = { m_quadIbo, m_headVbo, m_dotVbo, m_ptDotVbo };
-    m_gl->glDeleteBuffers(4, bufs);
-    m_quadIbo = m_headVbo = m_dotVbo = m_ptDotVbo = 0;
+    for (Group &group : m_groups)
+        releaseBatches(group);
+    m_groups.clear();
+    m_trackGroup.clear();
+    m_builtTracks.clear();
+    m_segments = 0;
+    for (const DotTrack &dot : qAsConst(m_ptDots))
+        m_gl->glDeleteBuffers(1, &dot.vbo);
+    m_ptDots.clear();
+    GLuint bufs[3] = { m_quadIbo, m_headVbo, m_dotVbo };
+    m_gl->glDeleteBuffers(3, bufs);
+    m_quadIbo = m_headVbo = m_dotVbo = 0;
     delete m_lineProg;
     delete m_dotProg;
     m_lineProg = m_dotProg = nullptr;
     m_gl = nullptr;
 }
 
-void TrackLayer::releaseBatches()
+void TrackLayer::releaseBatches(Group &group)
 {
-    for (const Batch &b : qAsConst(m_batches))
-        m_gl->glDeleteBuffers(1, &b.vbo);
-    m_batches.clear();
-    m_trackPieces.clear();
-    m_segments = 0;
+    for (const Batch &batch : qAsConst(group.batches))
+        m_gl->glDeleteBuffers(1, &batch.vbo);
+    group.batches.clear();
+}
+
+static float relativeTime(qint64 ms, qint64 baseTime)
+{
+    return float((ms - baseTime) / 1000.0);
+}
+
+static float endpointRadius(TrackSource source, double scale)
+{
+    return float((source == TrackSource::RadarRaw ? 3.5 : 6.0) * scale);
+}
+
+void TrackLayer::setDotScale(TrackSource source, double scale)
+{
+    m_dotScale[int(source)] = scale;
+    for (Group &group : m_groups)
+        if (group.source == source)
+            group.radiusPx = endpointRadius(source, scale);
+}
+
+void TrackLayer::setFileColorOverride(const QString &key, const QColor &color)
+{
+    m_fileColor[key] = color;
+    const int g = groupIndex(key);
+    if (g >= 0)
+        m_groups[g].color = color;
 }
 
 // WGS84 → 场景坐标。GCJ-02 只是加一个和经纬度有关的偏移，境外恒等。
@@ -298,9 +329,6 @@ void TrackLayer::setSceneGcj(bool on)
     if (m_sceneGcj == on)
         return;
     m_sceneGcj = on;
-    // 几何全部要按新坐标系重算：静态批次走 m_styleVersion，
-    // 拾取缓存/点迹/头部段各有一份缓存，必须一起失效。
-    ++m_styleVersion;
     m_pick.clear();
     m_pickVersion = ~quint64(0);
     m_ptDotsBuiltVersion = ~quint64(0);
@@ -314,8 +342,6 @@ void TrackLayer::setRadarPointMode(RadarPointMode mode)
     if (m_radarMode == mode)
         return;
     m_radarMode = mode;
-    ++m_styleVersion;
-    m_pick.clear();
     m_pickVersion = ~quint64(0);
     m_rangeVersion = ~quint64(0);
     m_ptDotsBuiltVersion = ~quint64(0);
@@ -326,7 +352,11 @@ void TrackLayer::setRadarPointMode(RadarPointMode mode)
 
 void TrackLayer::setStore(const TrackStore *store)
 {
+    if (m_store == store)
+        return;
     m_store = store;
+    m_rangeVersion = ~quint64(0);
+    m_ptDotsDirty = true;
     m_builtVersion = ~quint64(0);
     m_pickVersion = ~quint64(0);
     m_dynamicDirty = true;
@@ -367,8 +397,6 @@ void TrackLayer::setColorMode(TrackColorMode mode)
     if (m_colorMode == mode)
         return;
     m_colorMode = mode;
-    m_dynamicDirty = true;
-    m_ptDotsDirty = true;
 }
 
 QColor TrackLayer::trackBatchColor(const Track &t)
@@ -467,7 +495,7 @@ void TrackLayer::rebuildDrawRanges()
         if (m_groupFull[g] || maskedOut || m_mutedTracks.contains(i))
             continue;
         QVector<Piece> &out = m_groupPieces[g];
-        for (const Piece &p : qAsConst(m_trackPieces[i])) {
+        for (const Piece &p : trackPieces(i)) {
             if (!out.isEmpty() && out.last().batch == p.batch && out.last().first + out.last().count == p.first)
                 out.last().count += p.count;
             else
@@ -496,22 +524,37 @@ bool TrackLayer::trackShown(int index) const
     return m_groups[m_trackGroup[index]].visible;
 }
 
-// 数据变化时重建静态线段：按导入文件分组，组内按 kQuadsPerBatch 切批上传；
-// 同时记下每条航迹落在哪些批次的哪一段，悬停和单独显示时直接重画这几段
-void TrackLayer::rebuildStatic()
+// Store 的版本包括文件改色。Qt 容器隐式共享，同一份航迹数组可直接沿用几何和拾取缓存。
+void TrackLayer::syncStaticGroups()
 {
-    releaseBatches();
-    m_groups.clear();
-    m_trackGroup.clear();
-    m_builtVersion = m_store->version();
-    m_builtStyleVersion = m_styleVersion;
-    m_dynamicDirty = true;
-    m_rangesDirty = true;
     const QVector<Track> &tracks = m_store->tracks();
-    m_ptDotsDirty = true;  // 样式重建后点迹也要刷新，避免沿用旧分组的颜色/范围
-    m_baseTime = m_store->minTime();
+    const quint64 version = m_store->version();
+    if (m_builtVersion != ~quint64(0) && tracks.isSharedWith(m_builtTracks)
+            && m_builtRadarMode == m_radarMode && m_builtSceneGcj == m_sceneGcj) {
+        for (Group &group : m_groups) {
+            const Track &t = tracks.at(group.members.first());
+            group.color = m_fileColor.value(group.key, m_store->fileColor(t.source, t.fileName));
+        }
+        if (m_ptDotsBuiltVersion == m_builtVersion)
+            m_ptDotsBuiltVersion = version;
+        if (m_rangeVersion == m_builtVersion)
+            m_rangeVersion = version;
+        if (m_pickVersion == m_builtVersion)
+            m_pickVersion = version;
+        m_builtVersion = version;
+        return;
+    }
+
+    QVector<Group> previous;
+    previous.swap(m_groups);
+    QHash<QString, int> previousIndex, index;
+    for (int g = 0; g < previous.size(); ++g)
+        previousIndex.insert(previous.at(g).key, g);
     m_trackGroup.resize(tracks.size());
-    m_trackPieces = QVector<QVector<Piece>>(tracks.size());
+    m_trackSlot.resize(tracks.size());
+    m_dynamicDirty = true;
+    m_ptDotsDirty = true;
+    m_rangesDirty = true;
     if (m_hoverTrack >= tracks.size())
         m_hoverTrack = -1;
     for (auto it = m_isoTracks.begin(); it != m_isoTracks.end();) {
@@ -527,37 +570,73 @@ void TrackLayer::rebuildStatic()
             ++it;
     }
 
-    QVector<QVector<int>> members;
     for (int i = 0; i < tracks.size(); ++i) {
         const Track &t = tracks[i];
         const QString key = trackSourceName(t.source) + QStringLiteral("::") + t.fileName;
-        int g = groupIndex(key);
+        int g = index.value(key, -1);
         if (g < 0) {
             Group grp;
             grp.key = key;
+            grp.source = t.source;
             grp.color = m_fileColor.contains(key) ? m_fileColor.value(key)
                                                   : m_store->fileColor(t.source, t.fileName);
             grp.alpha = t.source == TrackSource::RadarRaw ? 0.75f : 0.88f;
-            const double base = t.source == TrackSource::RadarRaw ? 3.5 : 6.0;
-            grp.radiusPx = float(base * m_dotScale.value(int(t.source), 1.0));
+            grp.radiusPx = endpointRadius(t.source, dotScale(t.source));
             grp.visible = !m_hidden.contains(key);
             g = m_groups.size();
             m_groups.append(grp);
-            members.append(QVector<int>());
+            index.insert(key, g);
         }
         m_trackGroup[i] = g;
-        members[g].append(i);
+        m_trackSlot[i] = m_groups[g].members.size();
+        m_groups[g].members.append(i);
     }
 
+    const qint64 baseTime = m_store->minTime();
+    m_segments = 0;
+    for (Group &group : m_groups) {
+        const int oldIndex = previousIndex.value(group.key, -1);
+        if (oldIndex >= 0 && m_builtSceneGcj == m_sceneGcj) {
+            Group &old = previous[oldIndex];
+            bool reuse = old.members.size() == group.members.size();
+            for (int i = 0; reuse && i < group.members.size(); ++i) {
+                const Track &oldTrack = m_builtTracks.at(old.members.at(i));
+                reuse = oldTrack.pointsForMode(m_builtRadarMode).isSharedWith(trackPoints(tracks.at(group.members.at(i))));
+            }
+            if (reuse) {
+                group.batches.swap(old.batches);
+                group.pieces.swap(old.pieces);
+                group.baseTime = old.baseTime;
+            }
+        }
+        if (group.pieces.isEmpty()) {
+            group.baseTime = baseTime;
+            rebuildGroup(group);
+        }
+        for (const Batch &batch : qAsConst(group.batches))
+            m_segments += batch.indexCount / 6;
+    }
+    for (Group &old : previous)
+        releaseBatches(old);
+    m_builtTracks = tracks;
+    m_builtVersion = version;
+    m_builtRadarMode = m_radarMode;
+    m_builtSceneGcj = m_sceneGcj;
+}
+
+void TrackLayer::rebuildGroup(Group &group)
+{
+    ++m_staticRebuilds;
+    ++m_groupRebuilds[group.key];
+    group.pieces.resize(group.members.size());
     QVector<float> verts;
     int quads = 0;
-    int group = 0;
     int curTrack = -1;
     int pieceFirst = 0;
     // 当前航迹在当前（尚未上传的）批次里的那一段
     auto closePiece = [&]() {
         if (curTrack >= 0 && quads > pieceFirst)
-            m_trackPieces[curTrack].append(Piece{m_batches.size(), pieceFirst, quads - pieceFirst});
+            group.pieces[curTrack].append(Piece{group.batches.size(), pieceFirst, quads - pieceFirst});
         pieceFirst = quads;
     };
     auto flush = [&]() {
@@ -565,48 +644,39 @@ void TrackLayer::rebuildStatic()
         if (quads == 0)
             return;
         Batch b;
-        b.group = group;
         b.indexCount = quads * 6;
         m_gl->glGenBuffers(1, &b.vbo);
         m_gl->glBindBuffer(GL_ARRAY_BUFFER, b.vbo);
         m_gl->glBufferData(GL_ARRAY_BUFFER, verts.size() * int(sizeof(float)), verts.constData(), GL_STATIC_DRAW);
-        m_batches.append(b);
-        m_segments += quads;
+        group.batches.append(b);
         verts.clear();
         quads = 0;
         pieceFirst = 0;
     };
     verts.reserve(kQuadsPerBatch * 4 * kLineStride);
-    for (group = 0; group < m_groups.size(); ++group) {
-        for (int ti : qAsConst(members[group])) {
-            curTrack = ti;
-            pieceFirst = quads;
-            const QVector<TrackPoint> &pts = trackPoints(tracks[ti]);
-            for (int j = 1; j < pts.size(); ++j) {
-                const TrackPoint &a = pts[j - 1], &b = pts[j];
-                if (a.lat == b.lat && a.lon == b.lon)
-                    continue;   // 原地重复点：不生成退化线段（RadarView 的“鬼影”来源之一）
-                // 细分出的每一小段都用终点时刻，回放时整段走完才出现，进行中的部分由头部段绘制；
-                // 另带起点时刻，时间筛选时两端都在窗口内的线段才画（与 RadarView 裁剪点后连线一致）
-                const float t = relTime(b.t);
-                const float t0 = relTime(a.t);
-                forEachPiece(a.lon, a.lat, b.lon, b.lat, [&](const QVector3D &p0, const QVector3D &p1) {
-                    pushQuad(verts, p0, p1, t, t0);
-                    if (++quads == kQuadsPerBatch)
-                        flush();
-                }, m_sceneGcj);
-            }
-            closePiece();
+    for (int slot = 0; slot < group.members.size(); ++slot) {
+        curTrack = slot;
+        pieceFirst = quads;
+        const QVector<TrackPoint> &pts = trackPoints(m_store->tracks().at(group.members.at(slot)));
+        for (int j = 1; j < pts.size(); ++j) {
+            const TrackPoint &a = pts[j - 1], &b = pts[j];
+            if (a.lat == b.lat && a.lon == b.lon)
+                continue;   // 原地重复点：不生成退化线段（RadarView 的“鬼影”来源之一）
+            // 细分出的每一小段都用终点时刻，回放时整段走完才出现，进行中的部分由头部段绘制；
+            // 另带起点时刻，时间筛选时两端都在窗口内的线段才画（与 RadarView 裁剪点后连线一致）
+            const float t = relativeTime(b.t, group.baseTime);
+            const float t0 = relativeTime(a.t, group.baseTime);
+            forEachPiece(a.lon, a.lat, b.lon, b.lat, [&](const QVector3D &p0, const QVector3D &p1) {
+                pushQuad(verts, p0, p1, t, t0);
+                if (++quads == kQuadsPerBatch)
+                    flush();
+            }, m_sceneGcj);
         }
-        curTrack = -1;
-        flush();
+        closePiece();
     }
+    curTrack = -1;
+    flush();
     m_gl->glBindBuffer(GL_ARRAY_BUFFER, 0);
-}
-
-float TrackLayer::relTime(qint64 ms) const
-{
-    return float((ms - m_baseTime) / 1000.0);
 }
 
 void TrackLayer::setTimeFilter(bool active, qint64 minMs, qint64 maxMs)
@@ -661,7 +731,7 @@ QColor TrackLayer::pointDotColor(int track) const
 {
     for (const DotTrack &dot : m_ptDots)
         if (dot.track == track)
-            return dot.color;
+            return trackColor(track);
     return QColor();
 }
 
@@ -669,29 +739,51 @@ QColor TrackLayer::pointDotColor(int track) const
 void TrackLayer::rebuildPointDots()
 {
     m_ptDotsDirty = false;
-    m_ptDots.clear();
+    QVector<DotTrack> previous;
+    previous.swap(m_ptDots);
+    QHash<int, int> oldIndex;
+    for (int i = 0; i < previous.size(); ++i)
+        oldIndex.insert(previous.at(i).track, i);
     m_ptDotsBuiltVersion = m_store->version();
     ensureRanges();
     const QVector<Track> &tracks = m_store->tracks();
-    QVector<float> v;
     for (int ti : qAsConst(m_ptDotTracks)) {
         if (ti < 0 || ti >= tracks.size() || m_lo[ti] > m_hi[ti])
             continue;
-        DotTrack d;
-        d.track = ti;
-        d.first = v.size() / (4 * kDotStride);
         const QVector<TrackPoint> &pts = trackPoints(tracks[ti]);
-        for (int k = m_lo[ti]; k <= m_hi[ti]; ++k) {
-            pushDot(v, scenePos(pts[k].lon, pts[k].lat, kAltitudeM));
-            d.t.append(pts[k].t);
-            d.pos.append(scenePos(pts[k].lon, pts[k].lat, kAltitudeM));
+        const int count = m_hi[ti] - m_lo[ti] + 1;
+        const int old = oldIndex.value(ti, -1);
+        if (old >= 0) {
+            DotTrack &dot = previous[old];
+            if (dot.vbo && m_sceneGcj == m_ptDotsGcj && dot.input.isSharedWith(pts)
+                    && dot.firstPoint == m_lo[ti] && dot.count == count) {
+                m_ptDots.append(dot);
+                dot.vbo = 0;
+                continue;
+            }
         }
-        d.count = d.t.size();
-        d.color = trackColor(ti);
-        m_ptDots.append(d);
+        DotTrack dot;
+        dot.track = ti;
+        dot.firstPoint = m_lo[ti];
+        dot.count = count;
+        dot.input = pts;
+        QVector<float> verts;
+        for (int k = m_lo[ti]; k <= m_hi[ti]; ++k) {
+            const QVector3D pos = scenePos(pts[k].lon, pts[k].lat, kAltitudeM);
+            pushDot(verts, pos);
+            dot.t.append(pts[k].t);
+            dot.pos.append(pos);
+        }
+        m_gl->glGenBuffers(1, &dot.vbo);
+        m_gl->glBindBuffer(GL_ARRAY_BUFFER, dot.vbo);
+        m_gl->glBufferData(GL_ARRAY_BUFFER, verts.size() * int(sizeof(float)), verts.constData(), GL_STATIC_DRAW);
+        ++m_ptDotUploads;
+        m_ptDots.append(dot);
     }
-    m_gl->glBindBuffer(GL_ARRAY_BUFFER, m_ptDotVbo);
-    m_gl->glBufferData(GL_ARRAY_BUFFER, v.size() * int(sizeof(float)), v.constData(), GL_STATIC_DRAW);
+    for (const DotTrack &dot : qAsConst(previous))
+        if (dot.vbo)
+            m_gl->glDeleteBuffers(1, &dot.vbo);
+    m_ptDotsGcj = m_sceneGcj;
     m_gl->glBindBuffer(GL_ARRAY_BUFFER, 0);
 }
 
@@ -718,13 +810,14 @@ void TrackLayer::rebuildDynamic()
     m_hoverDot = -1;
     m_visibleTracks = 0;
     m_endpoints.clear();
-    const float nowRel = relTime(m_replayTime);
 
     for (int g = 0; g < m_groups.size(); ++g) {
         m_headRanges[g].first = heads.size() / (4 * kLineStride);
         m_dotRanges[g].first = dots.size() / (4 * kDotStride);
-        for (int i = 0; i < tracks.size(); ++i) {
-            if (m_trackGroup[i] != g || !trackShown(i) || m_lo[i] > m_hi[i])
+        const Group &group = m_groups.at(g);
+        const float nowRel = relativeTime(m_replayTime, group.baseTime);
+        for (int i : group.members) {
+            if (!trackShown(i) || m_lo[i] > m_hi[i])
                 continue;
             const QVector<TrackPoint> &pts = trackPoints(tracks[i]);
             if (pts.isEmpty())
@@ -739,7 +832,7 @@ void TrackLayer::rebuildDynamic()
             } else {
                 const int headFirst = heads.size() / (4 * kLineStride);
                 const TrackPoint &a = pts[last];
-                const float t0 = relTime(a.t);
+                const float t0 = relativeTime(a.t, group.baseTime);
                 if (lon != a.lon || lat != a.lat)
                     forEachPiece(a.lon, a.lat, lon, lat, [&](const QVector3D &p0, const QVector3D &p1) {
                         pushQuad(heads, p0, p1, nowRel, t0);
@@ -773,16 +866,18 @@ void TrackLayer::draw(const QMatrix4x4 &mvp, const QSize &viewportPx, float dpr)
     m_hoverDrawn = false;
     if (!isReady() || !m_store)
         return;
-    if (m_store->version() != m_builtVersion || m_styleVersion != m_builtStyleVersion)
-        rebuildStatic();
-    if (m_groups.isEmpty())
-        return;
-    if (m_dynamicDirty || m_replay)
+    if (m_store->version() != m_builtVersion || m_builtSceneGcj != m_sceneGcj || m_builtRadarMode != m_radarMode)
+        syncStaticGroups();
+    if (m_dynamicDirty || (m_replay && !m_groups.isEmpty()))
         rebuildDynamic();
     if (m_rangesDirty)
         rebuildDrawRanges();
     if (m_ptDotsDirty || m_ptDotsBuiltVersion != m_store->version())
         rebuildPointDots();
+    if (m_groups.isEmpty()) {
+        m_ptDotsDrawn = 0;
+        return;
+    }
 
     QOpenGLFunctions *gl = m_gl;
     const QVector2D vp(float(qMax(1, viewportPx.width())), float(qMax(1, viewportPx.height())));
@@ -804,15 +899,27 @@ void TrackLayer::draw(const QMatrix4x4 &mvp, const QSize &viewportPx, float dpr)
     m_lineProg->setUniformValue(m_uLineViewport, vp);
     m_lineProg->setUniformValue(m_uLineEye, m_eye);
     m_lineProg->setUniformValue(m_uLineHalfWidth, QVector2D(hw, hw + 1.0f));
-    const float nowRel = float((m_replayTime - m_baseTime) / 1000.0);
-    QVector2D window(-1e30f, 1e30f);
-    if (m_replay)
-        window = QVector2D(m_trailSeconds > 0.0 ? float(nowRel - m_trailSeconds) : -1e30f, nowRel);
     const QVector2D allTime(-1e30f, 1e30f);
-    m_lineProg->setUniformValue(m_uLineWindow, window);
-    // 时间筛选窗口；回放头部段的起点是已经过的点，必在窗口内，结束时刻是当前时刻，也不超出（回放范围跟随筛选结果）
-    m_lineProg->setUniformValue(m_uLineFilter, m_filterOn ? QVector2D(relTime(m_filterMin) - 0.001f, relTime(m_filterMax) + 0.001f)
-                                                          : allTime);
+    m_lineProg->setUniformValue(m_uLineWindow, allTime);
+    m_lineProg->setUniformValue(m_uLineFilter, allTime);
+    // 文件可能在不同时间导入；裁剪窗口始终相对于该 VBO 上传时的时间原点。
+    int timeGroup = -1;
+    bool drawingHead = false;
+    auto setTimeWindow = [&](int g, bool head) {
+        if ((!m_replay && !m_filterOn) || (g == timeGroup && head == drawingHead))
+            return;
+        const qint64 base = m_groups.at(g).baseTime;
+        if (m_filterOn && timeGroup != g)
+            m_lineProg->setUniformValue(m_uLineFilter, QVector2D(relativeTime(m_filterMin, base) - 0.001f,
+                                                                 relativeTime(m_filterMax, base) + 0.001f));
+        if (m_replay) {
+            const float now = relativeTime(m_replayTime, base);
+            const float start = m_trailSeconds > 0.0 ? float(now - m_trailSeconds) : allTime.x();
+            m_lineProg->setUniformValue(m_uLineWindow, head ? allTime : QVector2D(start, now));
+        }
+        timeGroup = g;
+        drawingHead = head;
+    };
     for (int a = 0; a < 3; ++a)
         gl->glEnableVertexAttribArray(GLuint(a));
 
@@ -833,8 +940,10 @@ void TrackLayer::draw(const QMatrix4x4 &mvp, const QSize &viewportPx, float dpr)
     };
     // 某条航迹的静态线段：属性指针移到它在批次里的起点，共用同一份索引
     auto drawTrackPieces = [&](int ti) {
-        for (const Piece &p : m_trackPieces[ti]) {
-            gl->glBindBuffer(GL_ARRAY_BUFFER, m_batches[p.batch].vbo);
+        const int g = m_trackGroup.at(ti);
+        setTimeWindow(g, false);
+        for (const Piece &p : trackPieces(ti)) {
+            gl->glBindBuffer(GL_ARRAY_BUFFER, m_groups.at(g).batches.at(p.batch).vbo);
             setLineAttribs(qintptr(p.first) * 4 * kLineStride * qintptr(sizeof(float)));
             gl->glDrawElements(GL_TRIANGLES, p.count * 6, GL_UNSIGNED_SHORT, nullptr);
         }
@@ -862,14 +971,14 @@ void TrackLayer::draw(const QMatrix4x4 &mvp, const QSize &viewportPx, float dpr)
             m_lineProg->setUniformValue(m_uLineHalfWidth, QVector2D(mutedHw, mutedHw + 1.0f));
             m_lineProg->setUniformValue(m_uLineColor, kMutedColor);
             for (int ti : qAsConst(m_mutedTracks)) {
-                if (!trackShown(ti) || m_trackPieces[ti].isEmpty())
+                if (!trackShown(ti) || trackPieces(ti).isEmpty())
                     continue;
                 drawTrackPieces(ti);
             }
             m_lineProg->setUniformValue(m_uLineHalfWidth, QVector2D(hw, hw + 1.0f));
         }
         for (int ti = 0; ti < m_trackGroup.size(); ++ti) {
-            if (!trackShown(ti) || m_trackPieces[ti].isEmpty() || m_mutedTracks.contains(ti))
+            if (!trackShown(ti) || trackPieces(ti).isEmpty() || m_mutedTracks.contains(ti))
                 continue;
             m_lineProg->setUniformValue(m_uLineColor, trackColorVec(ti));
             drawTrackPieces(ti);
@@ -879,26 +988,31 @@ void TrackLayer::draw(const QMatrix4x4 &mvp, const QSize &viewportPx, float dpr)
             m_lineProg->setUniformValue(m_uLineHalfWidth, QVector2D(mutedHw, mutedHw + 1.0f));
             m_lineProg->setUniformValue(m_uLineColor, kMutedColor);
             for (int ti : qAsConst(m_mutedTracks)) {
-                if (!trackShown(ti) || m_trackPieces[ti].isEmpty())
+                if (!trackShown(ti) || trackPieces(ti).isEmpty())
                     continue;
                 drawTrackPieces(ti);
             }
             m_lineProg->setUniformValue(m_uLineHalfWidth, QVector2D(hw, hw + 1.0f));
         }
-        for (const Batch &b : qAsConst(m_batches)) {
-            if (!m_groups[b.group].visible || !m_groupFull[b.group])
+        for (int g = 0; g < m_groups.size(); ++g) {
+            const Group &group = m_groups.at(g);
+            if (!group.visible || !m_groupFull[g])
                 continue;
-            m_lineProg->setUniformValue(m_uLineColor, groupColor(b.group));
-            gl->glBindBuffer(GL_ARRAY_BUFFER, b.vbo);
-            setLineAttribs(0);
-            gl->glDrawElements(GL_TRIANGLES, b.indexCount, GL_UNSIGNED_SHORT, nullptr);
+            setTimeWindow(g, false);
+            m_lineProg->setUniformValue(m_uLineColor, groupColor(g));
+            for (const Batch &batch : group.batches) {
+                gl->glBindBuffer(GL_ARRAY_BUFFER, batch.vbo);
+                setLineAttribs(0);
+                gl->glDrawElements(GL_TRIANGLES, batch.indexCount, GL_UNSIGNED_SHORT, nullptr);
+            }
         }
         for (int g = 0; g < m_groups.size(); ++g) {
             if (!m_groups[g].visible || m_groupFull[g] || m_groupPieces[g].isEmpty())
                 continue;
             m_lineProg->setUniformValue(m_uLineColor, groupColor(g));
+            setTimeWindow(g, false);
             for (const Piece &p : qAsConst(m_groupPieces[g])) {
-                gl->glBindBuffer(GL_ARRAY_BUFFER, m_batches[p.batch].vbo);
+                gl->glBindBuffer(GL_ARRAY_BUFFER, m_groups.at(g).batches.at(p.batch).vbo);
                 setLineAttribs(qintptr(p.first) * 4 * kLineStride * qintptr(sizeof(float)));
                 gl->glDrawElements(GL_TRIANGLES, p.count * 6, GL_UNSIGNED_SHORT, nullptr);
             }
@@ -924,10 +1038,10 @@ void TrackLayer::draw(const QMatrix4x4 &mvp, const QSize &viewportPx, float dpr)
         }
     };
     if (m_replay) {
-        m_lineProg->setUniformValue(m_uLineWindow, allTime);
         if (m_colorMode == TrackColorMode::ByTrack || !m_mutedTracks.isEmpty()) {
             gl->glBindBuffer(GL_ARRAY_BUFFER, m_headVbo);
             for (const TrackHeadSpan &sp : qAsConst(m_headSpans)) {
+                setTimeWindow(m_trackGroup.at(sp.track), true);
                 const bool muted = m_mutedTracks.contains(sp.track);
                 const float useHw = muted ? mutedHw : hw;
                 m_lineProg->setUniformValue(m_uLineHalfWidth, QVector2D(useHw, useHw + 1.0f));
@@ -937,17 +1051,19 @@ void TrackLayer::draw(const QMatrix4x4 &mvp, const QSize &viewportPx, float dpr)
             m_lineProg->setUniformValue(m_uLineHalfWidth, QVector2D(hw, hw + 1.0f));
         } else {
             drawRanges(m_headVbo, m_headRanges, kLineStride, setLineAttribs,
-                       [&](int g) { m_lineProg->setUniformValue(m_uLineColor, groupColor(g)); });
+                       [&](int g) {
+                           setTimeWindow(g, true);
+                           m_lineProg->setUniformValue(m_uLineColor, groupColor(g));
+                       });
         }
     }
     // 悬停：同一条航迹用红色宽线再画一遍，压在其他航迹上面
     if (hover) {
         m_lineProg->setUniformValue(m_uLineHalfWidth, QVector2D(hoverHw, hoverHw + 1.0f));
         m_lineProg->setUniformValue(m_uLineColor, kHoverColor);
-        m_lineProg->setUniformValue(m_uLineWindow, window);
         drawTrackPieces(m_hoverTrack);
         if (m_replay && m_hoverHead.count > 0) {
-            m_lineProg->setUniformValue(m_uLineWindow, allTime);
+            setTimeWindow(m_trackGroup.at(m_hoverTrack), true);
             gl->glBindBuffer(GL_ARRAY_BUFFER, m_headVbo);
             drawRange(m_hoverHead, kLineStride, setLineAttribs);
         }
@@ -999,7 +1115,6 @@ void TrackLayer::draw(const QMatrix4x4 &mvp, const QSize &viewportPx, float dpr)
     // 点迹：直径 m_ptDotPx（RadarView pixelSize 是直径），黑色描边
     m_ptDotsDrawn = 0;
     if (!m_ptDots.isEmpty()) {
-        gl->glBindBuffer(GL_ARRAY_BUFFER, m_ptDotVbo);
         m_dotProg->setUniformValue(m_uDotRadius, m_ptDotPx * 0.5f * dpr + 1.0f);
         for (const DotTrack &d : qAsConst(m_ptDots)) {
             if (!trackShown(d.track))
@@ -1007,9 +1122,11 @@ void TrackLayer::draw(const QMatrix4x4 &mvp, const QSize &viewportPx, float dpr)
             const int n = dotShownCount(d);
             if (n <= 0)
                 continue;
-            m_dotProg->setUniformValue(m_uDotColor, QVector4D(float(d.color.redF()), float(d.color.greenF()),
-                                                              float(d.color.blueF()), 1.0f));
-            drawRange(GroupRange{d.first, n}, kDotStride, setDotAttribs);
+            gl->glBindBuffer(GL_ARRAY_BUFFER, d.vbo);
+            const QColor color = trackColor(d.track);
+            m_dotProg->setUniformValue(m_uDotColor, QVector4D(float(color.redF()), float(color.greenF()),
+                                                              float(color.blueF()), 1.0f));
+            drawRange(GroupRange{0, n}, kDotStride, setDotAttribs);
             m_ptDotsDrawn += n;
         }
     }
@@ -1034,12 +1151,16 @@ void TrackLayer::ensurePickCache() const
         return;
     m_pickVersion = m_store->version();
     const QVector<Track> &tracks = m_store->tracks();
-    m_pick = QVector<PickTrack>(tracks.size());
+    m_pick.resize(tracks.size());
     for (int i = 0; i < tracks.size(); ++i) {
         const QVector<TrackPoint> &pts = trackPoints(tracks[i]);
+        PickTrack &pk = m_pick[i];
+        if (pk.input.isSharedWith(pts))
+            continue;
+        pk = PickTrack();
+        pk.input = pts;
         if (pts.isEmpty())
             continue;
-        PickTrack &pk = m_pick[i];
         pk.pos.reserve(pts.size());
         pk.t.reserve(pts.size());
         pk.pos.append(scenePos(pts[0].lon, pts[0].lat, kAltitudeM));

@@ -35,7 +35,6 @@ namespace selftest {
 // 使用真实 data/ 数据验证 Phase 1/2/3 新增能力，日志写 debugtest.log
 void runDebugTest(MainWindow *w, const QString &mat, const QString &detDir, const QString &adsbCsv)
 {
-    Q_UNUSED(adsbCsv);
     struct State {
         QFile log;
         QTextStream out;
@@ -82,6 +81,88 @@ void runDebugTest(MainWindow *w, const QString &mat, const QString &detDir, cons
         st->out.flush();
         st->log.close();
         QCoreApplication::exit(st->failures == 0 ? 0 : 1);
+    };
+
+    // 前面的诊断用例依赖纯雷达数据；最后再导入 CSV，同时观察两组真实 VBO。
+    auto testStaticGroups = [=]() {
+        if (adsbCsv.isEmpty()) {
+            finish();
+            return;
+        }
+        const int radarCount = store->size();
+        auto imported = std::make_shared<QMetaObject::Connection>();
+        *imported = QObject::connect(w, &MainWindow::importFinished, w, [=](bool ok, const QString &msg) {
+            QObject::disconnect(*imported);
+            check(ok && store->size() > radarCount, QStringLiteral("导入对照 ADS-B 文件：%1").arg(msg));
+            if (!ok || store->size() <= radarCount) {
+                finish();
+                return;
+            }
+            afterFrames([=]() {
+                TrackLayer *layer = g->trackLayer();
+                const auto groupKey = [](const Track &t) {
+                    return trackSourceName(t.source) + QStringLiteral("::") + t.fileName;
+                };
+                const QString radar = groupKey(store->tracks().first());
+                const QString adsb = groupKey(store->tracks().at(radarCount));
+                rp->stop();
+                layer->setPointDotTracks({0, radarCount});
+                g->grabFramebuffer();
+                const quint64 dotUploads = layer->pointDotUploadCount();
+                const quint64 version = layer->builtVersion();
+                const quint64 total = layer->staticRebuildCount();
+                const quint64 radarBefore = layer->groupRebuildCount(radar);
+                const quint64 adsbBefore = layer->groupRebuildCount(adsb);
+                check(version == store->version() && radarBefore > 0 && adsbBefore > 0
+                          && layer->pointDotColor(0).isValid() && layer->pointDotColor(radarCount).isValid(),
+                      QStringLiteral("静态几何就绪 version=%1 total=%2 radar=%3 adsb=%4")
+                          .arg(version).arg(total).arg(radarBefore).arg(adsbBefore));
+
+                w->setTrackColorMode(TrackLayer::TrackColorMode::ByTrack);
+                const quint64 frame = g->frameCount();
+                g->grabFramebuffer();
+                g->grabFramebuffer();
+                check(g->frameCount() >= frame + 2 && layer->builtVersion() == version
+                          && layer->staticRebuildCount() == total && layer->pointDotUploadCount() == dotUploads,
+                      QStringLiteral("按批号分色两帧后静态重建 %1 -> %2").arg(total).arg(layer->staticRebuildCount()));
+                w->setTrackColorMode(TrackLayer::TrackColorMode::ByFile);
+                const QColor color(Qt::magenta);
+                w->applyTrackColor(0, color);
+                layer->setDotScale(TrackSource::Radar, layer->dotScale(TrackSource::Radar) + 0.5);
+                g->grabFramebuffer();
+                check(layer->trackColor(0) == color && layer->builtVersion() == store->version()
+                          && layer->pointDotColor(0) == color && layer->pointDotUploadCount() == dotUploads
+                          && layer->staticRebuildCount() == total,
+                      QStringLiteral("单文件颜色与端点大小修改后静态重建 %1 -> %2").arg(total).arg(layer->staticRebuildCount()));
+
+                layer->setGroupVisible(adsb, false);
+                g->grabFramebuffer();
+                const int hiddenCount = layer->visibleTrackCount();
+                layer->setGroupVisible(adsb, true);
+                g->grabFramebuffer();
+                check(hiddenCount == radarCount && layer->visibleTrackCount() == store->size()
+                          && layer->staticRebuildCount() == total && layer->pointDotUploadCount() == dotUploads,
+                      QStringLiteral("切换 ADS-B 显隐后端点 %1 -> %2，静态重建 %3")
+                          .arg(hiddenCount).arg(layer->visibleTrackCount()).arg(layer->staticRebuildCount()));
+
+                int switches = 0;
+                for (RadarPointMode mode : {RadarPointMode::Associated, RadarPointMode::Smooth}) {
+                    w->setRadarPointMode(mode);
+                    g->grabFramebuffer();
+                    ++switches;
+                    check(layer->groupRebuildCount(radar) == radarBefore + switches
+                              && layer->groupRebuildCount(adsb) == adsbBefore
+                              && layer->pointDotUploadCount() == dotUploads + switches
+                              && layer->staticRebuildCount() == total + switches,
+                          QStringLiteral("切换%1后静态重建 radar=%2 adsb=%3 total=%4")
+                              .arg(radarPointModeName(mode)).arg(layer->groupRebuildCount(radar))
+                              .arg(layer->groupRebuildCount(adsb)).arg(layer->staticRebuildCount()));
+                }
+                check(g->glErrorCount() == 0, QStringLiteral("分组重绘 OpenGL 错误数=%1").arg(g->glErrorCount()));
+                finish();
+            });
+        });
+        w->importFile(TrackSource::Adsb, adsbCsv);
     };
 
     // 1. 导入真实雷达数据 track_20251210175946.mat
@@ -491,7 +572,7 @@ void runDebugTest(MainWindow *w, const QString &mat, const QString &detDir, cons
                                         pwin->close();
                                         check(g->glErrorCount() == 0,
                                               QStringLiteral("全程 OpenGL 错误数=%1").arg(g->glErrorCount()));
-                                        finish();
+                                        testStaticGroups();
                                     });
                                 });
                             });
