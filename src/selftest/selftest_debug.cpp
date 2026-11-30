@@ -16,6 +16,8 @@
 #include "trackparsers.h"
 #include "trackpointdialog.h"
 
+#include <QCheckBox>
+#include <QComboBox>
 #include <QCoreApplication>
 #include <QDir>
 #include <QElapsedTimer>
@@ -242,6 +244,36 @@ void runDebugTest(MainWindow *w, const QString &mat, const QString &detDir, cons
                           QStringLiteral("Phase 2 打开时序分析窗口并生成 %1 张曲线图")
                               .arg(awin ? awin->seriesChartCount() : 0));
                     if (awin) {
+                        auto checkTrackCombos = [&](int index) {
+                            for (const QString &name : {QStringLiteral("analysisTrack"), QStringLiteral("compareTrackA"),
+                                                        QStringLiteral("compareTrackB")}) {
+                                const QComboBox *combo = awin->findChild<QComboBox *>(name);
+                                check(combo && combo->count() == store->size() &&
+                                          combo->currentData().toString() == store->tracks().at(index).key(),
+                                      QStringLiteral("Phase 2 %1 列出全部 %2 条航迹并选中请求的航迹 %3")
+                                          .arg(name).arg(store->size()).arg(index));
+                            }
+                        };
+                        check(awin->trackComboRefreshCount() == 1, QStringLiteral("Phase 2 首开仅填充一次航迹列表"));
+                        checkTrackCombos(0);
+                        const auto charts = awin->findChildren<TimeSeriesChart *>();
+                        const int visibleCharts = awin->seriesChartCount();
+                        QCheckBox *residuals = awin->findChild<QCheckBox *>(QStringLiteral("analysisResiduals"));
+                        if (residuals) {
+                            residuals->setChecked(false);
+                            check(awin->seriesChartCount() < visibleCharts, QStringLiteral("Phase 2 取消显示新息隐藏残差图"));
+                            residuals->setChecked(true);
+                        }
+                        check(residuals && awin->seriesChartCount() == visibleCharts &&
+                                  awin->findChildren<TimeSeriesChart *>() == charts,
+                              QStringLiteral("Phase 2 恢复显示项时复用原图表控件"));
+                        const auto samples = awin->lastCompareResult().samples;
+                        w->showTrackAnalysis(0, 1);
+                        check(!samples.isEmpty() && samples.isSharedWith(awin->lastCompareResult().samples),
+                              QStringLiteral("Phase 2 同航迹切页复用误差对比结果"));
+                        w->showTrackAnalysis(1, 0);
+                        check(awin->trackComboRefreshCount() == 1, QStringLiteral("Phase 2 切换航迹复用列表"));
+                        checkTrackCombos(1);
                         awin->openForTrack(0, 1);
                         check(awin->lastCompareResult().samples.size() > 0,
                               QStringLiteral("Phase 2 误差对比页生成配对样本 %1 条")

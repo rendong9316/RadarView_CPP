@@ -13,6 +13,7 @@
 #include <QScrollArea>
 #include <QSignalBlocker>
 #include <QSpinBox>
+#include <QStandardItemModel>
 #include <QTabWidget>
 #include <QVBoxLayout>
 #include <algorithm>
@@ -62,11 +63,19 @@ TrackAnalysisWindow::TrackAnalysisWindow(const TrackStore *store, QWidget *paren
     setWindowFlag(Qt::Window, true);
     setWindowTitle(QStringLiteral("航迹时序分析与定量对比"));
     buildUi();
-    refreshTracks();
     resize(1080, 740);
 }
 
 TrackAnalysisWindow::~TrackAnalysisWindow() = default;
+
+void TrackAnalysisWindow::showEvent(QShowEvent *e)
+{
+    QWidget::showEvent(e);
+    if (!m_trackModel)
+        refreshTracks();
+    else
+        emitCompareOverlay();
+}
 
 void TrackAnalysisWindow::closeEvent(QCloseEvent *e)
 {
@@ -119,6 +128,7 @@ QWidget *TrackAnalysisWindow::buildSeriesTab()
     QHBoxLayout *bar = new QHBoxLayout;
     bar->addWidget(new QLabel(QStringLiteral("航迹:"), page));
     m_trackCombo = new QComboBox(page);
+    m_trackCombo->setObjectName(QStringLiteral("analysisTrack"));
     m_trackCombo->setMinimumWidth(280);
     bar->addWidget(m_trackCombo, 1);
 
@@ -126,13 +136,14 @@ QWidget *TrackAnalysisWindow::buildSeriesTab()
     m_chkAssc = new QCheckBox(QStringLiteral("关联"), page);
     m_chkPred = new QCheckBox(QStringLiteral("预测"), page);
     m_chkResiduals = new QCheckBox(QStringLiteral("新息残差"), page);
+    m_chkResiduals->setObjectName(QStringLiteral("analysisResiduals"));
     m_chkSmooth->setChecked(true);
     m_chkAssc->setChecked(true);
     m_chkPred->setChecked(true);
     m_chkResiduals->setChecked(true);
     for (QCheckBox *c : { m_chkSmooth, m_chkAssc, m_chkPred, m_chkResiduals }) {
         bar->addWidget(c);
-        connect(c, &QCheckBox::toggled, this, &TrackAnalysisWindow::rebuildSeriesCharts);
+        connect(c, &QCheckBox::toggled, this, &TrackAnalysisWindow::updateSeriesVisibility);
     }
     QPushButton *resetBtn = new QPushButton(QStringLiteral("重置缩放"), page);
     connect(resetBtn, &QPushButton::clicked, this, [this]() {
@@ -158,10 +169,8 @@ QWidget *TrackAnalysisWindow::buildSeriesTab()
     scroll->setWidget(holder);
     lay->addWidget(scroll, 1);
 
-    connect(m_trackCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) {
-        if (!m_populating)
-            rebuildSeriesCharts();
-    });
+    connect(m_trackCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
+            this, &TrackAnalysisWindow::rebuildSeriesCharts);
     return page;
 }
 
@@ -184,12 +193,14 @@ QWidget *TrackAnalysisWindow::buildCompareTab()
     QHBoxLayout *row1 = new QHBoxLayout;
     row1->addWidget(new QLabel(QStringLiteral("基准 A:"), page));
     m_cmpTrackA = new QComboBox(page);
+    m_cmpTrackA->setObjectName(QStringLiteral("compareTrackA"));
     m_cmpModeA = makeModeCombo();
     row1->addWidget(m_cmpTrackA, 1);
     row1->addWidget(m_cmpModeA);
     row1->addSpacing(8);
     row1->addWidget(new QLabel(QStringLiteral("待测 B:"), page));
     m_cmpTrackB = new QComboBox(page);
+    m_cmpTrackB->setObjectName(QStringLiteral("compareTrackB"));
     m_cmpModeB = makeModeCombo();
     row1->addWidget(m_cmpTrackB, 1);
     row1->addWidget(m_cmpModeB);
@@ -261,10 +272,7 @@ QWidget *TrackAnalysisWindow::buildCompareTab()
     scroll->setWidget(holder);
     lay->addWidget(scroll, 1);
 
-    auto trig = [this]() {
-        if (!m_populating)
-            runComparison();
-    };
+    auto trig = &TrackAnalysisWindow::runComparison;
     connect(m_cmpTrackA, QOverload<int>::of(&QComboBox::currentIndexChanged), this, trig);
     connect(m_cmpModeA, QOverload<int>::of(&QComboBox::currentIndexChanged), this, trig);
     connect(m_cmpTrackB, QOverload<int>::of(&QComboBox::currentIndexChanged), this, trig);
@@ -274,59 +282,59 @@ QWidget *TrackAnalysisWindow::buildCompareTab()
     return page;
 }
 
+bool TrackAnalysisWindow::populateTrackModel()
+{
+    const quint64 version = m_store ? m_store->version() : 0;
+    if (m_trackModel && version == m_trackVersion)
+        return false;
+
+    // 三个框共享一次填好的模型。绑定和恢复选择期间不发布临时选中项。
+    const int count = m_store ? m_store->size() : 0;
+    QStandardItemModel *model = new QStandardItemModel(count, 1, this);
+    for (int i = 0; i < count; ++i) {
+        const Track &track = m_store->tracks().at(i);
+        QStandardItem *item = new QStandardItem(trackDisplayText(track));
+        item->setData(track.key(), Qt::UserRole);
+        model->setItem(i, item);
+    }
+    for (QComboBox *combo : {m_trackCombo, m_cmpTrackA, m_cmpTrackB}) {
+        const QSignalBlocker blocker(combo);
+        const int previous = m_store ? m_store->indexOf(combo->currentData().toString()) : -1;
+        combo->setModel(model);
+        const int fallback = combo == m_cmpTrackB && count > 1 ? 1 : 0;
+        combo->setCurrentIndex(previous >= 0 ? previous : (count ? fallback : -1));
+    }
+    delete m_trackModel;
+    m_trackModel = model;
+    m_trackVersion = version;
+    ++m_trackComboRefreshCount;
+    return true;
+}
+
 void TrackAnalysisWindow::refreshTracks()
 {
-    m_populating = true;
-    const QString prevKey = m_trackCombo->currentData().toString();
-    const QString prevA = m_cmpTrackA->currentData().toString();
-    const QString prevB = m_cmpTrackB->currentData().toString();
-    m_trackCombo->clear();
-    m_cmpTrackA->clear();
-    m_cmpTrackB->clear();
-
-    if (m_store) {
-        const QVector<Track> &tracks = m_store->tracks();
-        for (int i = 0; i < tracks.size(); ++i) {
-            const Track &t = tracks[i];
-            const QString txt = trackDisplayText(t);
-            m_trackCombo->addItem(txt, t.key());
-            m_cmpTrackA->addItem(txt, t.key());
-            m_cmpTrackB->addItem(txt, t.key());
-        }
+    if (populateTrackModel()) {
+        rebuildSeriesCharts();
+        runComparison();
     }
-    auto restore = [](QComboBox *cb, const QString &key, int fallback) {
-        const int idx = key.isEmpty() ? -1 : cb->findData(key);
-        if (idx >= 0)
-            cb->setCurrentIndex(idx);
-        else if (cb->count() > fallback)
-            cb->setCurrentIndex(fallback);
-    };
-    restore(m_trackCombo, prevKey, 0);
-    restore(m_cmpTrackA, prevA, 0);
-    restore(m_cmpTrackB, prevB, m_cmpTrackB->count() > 1 ? 1 : 0);
-    m_populating = false;
-    rebuildSeriesCharts();
-    runComparison();
 }
 
 void TrackAnalysisWindow::openForTrack(int trackIndex, int tabIndex)
 {
-    refreshTracks();
+    populateTrackModel();
     if (m_store && trackIndex >= 0 && trackIndex < m_store->size()) {
-        const QString key = m_store->tracks()[trackIndex].key();
-        const int idx = m_trackCombo->findData(key);
-        if (idx >= 0) {
-            m_trackCombo->setCurrentIndex(idx);
-            m_cmpTrackA->setCurrentIndex(idx);
-            m_cmpTrackB->setCurrentIndex(idx);
-            // 同航迹对比默认选 平滑 vs 关联（若有）
-            const Track &t = m_store->tracks()[trackIndex];
-            if (t.hasRawPoints()) {
-                m_cmpModeA->setCurrentIndex(0);
-                m_cmpModeB->setCurrentIndex(1);
-            }
+        const QSignalBlocker series(m_trackCombo), a(m_cmpTrackA), b(m_cmpTrackB);
+        const QSignalBlocker modeA(m_cmpModeA), modeB(m_cmpModeB);
+        m_trackCombo->setCurrentIndex(trackIndex);
+        m_cmpTrackA->setCurrentIndex(trackIndex);
+        m_cmpTrackB->setCurrentIndex(trackIndex);
+        if (m_store->tracks().at(trackIndex).hasRawPoints()) {
+            m_cmpModeA->setCurrentIndex(int(RadarPointMode::Smooth));
+            m_cmpModeB->setCurrentIndex(int(RadarPointMode::Associated));
         }
     }
+    rebuildSeriesCharts();
+    runComparison();
     m_tabs->setCurrentIndex(qBound(0, tabIndex, m_tabs->count() - 1));
     show();
     raise();
@@ -335,15 +343,18 @@ void TrackAnalysisWindow::openForTrack(int trackIndex, int tabIndex)
 
 void TrackAnalysisWindow::openCompare(int trackIndexA, int trackIndexB)
 {
-    refreshTracks();
-    if (m_store) {
-        if (trackIndexA >= 0 && trackIndexA < m_store->size())
-            m_cmpTrackA->setCurrentIndex(m_cmpTrackA->findData(m_store->tracks()[trackIndexA].key()));
-        if (trackIndexB >= 0 && trackIndexB < m_store->size())
-            m_cmpTrackB->setCurrentIndex(m_cmpTrackB->findData(m_store->tracks()[trackIndexB].key()));
+    const bool modelChanged = populateTrackModel();
+    {
+        const QSignalBlocker a(m_cmpTrackA), b(m_cmpTrackB);
+        if (trackIndexA >= 0 && trackIndexA < m_cmpTrackA->count())
+            m_cmpTrackA->setCurrentIndex(trackIndexA);
+        if (trackIndexB >= 0 && trackIndexB < m_cmpTrackB->count())
+            m_cmpTrackB->setCurrentIndex(trackIndexB);
     }
-    m_tabs->setCurrentIndex(1);
+    if (modelChanged)
+        rebuildSeriesCharts();
     runComparison();
+    m_tabs->setCurrentIndex(1);
     show();
     raise();
     activateWindow();
@@ -371,7 +382,7 @@ bool TrackAnalysisWindow::exportLastCompareCsv(const QString &path, QString *err
 
 void TrackAnalysisWindow::applyPresetCompare(RadarPointMode modeA, RadarPointMode modeB)
 {
-    m_populating = true;
+    const QSignalBlocker a(m_cmpTrackA), b(m_cmpTrackB), ma(m_cmpModeA), mb(m_cmpModeB);
     const int idx = m_trackCombo->currentIndex();
     if (idx >= 0 && idx < m_cmpTrackA->count()) {
         m_cmpTrackA->setCurrentIndex(idx);
@@ -379,7 +390,6 @@ void TrackAnalysisWindow::applyPresetCompare(RadarPointMode modeA, RadarPointMod
     }
     m_cmpModeA->setCurrentIndex(int(modeA));
     m_cmpModeB->setCurrentIndex(int(modeB));
-    m_populating = false;
     runComparison();
 }
 
@@ -403,100 +413,139 @@ void TrackAnalysisWindow::syncChartsHover(const QVector<TimeSeriesChart *> &grou
             ch->setLinkedHoverTime(ms, valid);
 }
 
+TimeSeriesChart *TrackAnalysisWindow::createSeriesChart()
+{
+    TimeSeriesChart *ch = new TimeSeriesChart;
+    m_chartsLay->insertWidget(m_chartsLay->count() - 1, ch);
+    m_seriesCharts.append(ch);
+    connect(ch, &TimeSeriesChart::xRangeChanged, this, [this, ch](double lo, double hi) {
+        syncChartsXRange(m_seriesCharts, ch, lo, hi);
+    });
+    connect(ch, &TimeSeriesChart::hoverTimeChanged, this, [this, ch](qint64 ms, bool valid) {
+        syncChartsHover(m_seriesCharts, ch, ms, valid);
+    });
+    connect(ch, &TimeSeriesChart::timePicked, this, [this](qint64 ms) {
+        emit replaySeekRequested(ms);
+        if (!m_store)
+            return;
+        const QString key = m_trackCombo->currentData().toString();
+        const int idx = m_store->indexOf(key);
+        if (idx < 0)
+            return;
+        const Track &tr = m_store->tracks()[idx];
+        if (tr.points.isEmpty())
+            return;
+        // 找最近采样点并在地图定位准星
+        int best = 0;
+        qint64 bestD = std::llabs(tr.points[0].t - ms);
+        for (int k = 1; k < tr.points.size(); ++k) {
+            const qint64 d = std::llabs(tr.points[k].t - ms);
+            if (d < bestD) {
+                bestD = d;
+                best = k;
+            }
+        }
+        const TrackPoint &pt = tr.points[best];
+        const QString lbl = QStringLiteral("%1  %2").arg(tr.flightNo.isEmpty() ? tr.id : tr.flightNo,
+                                                         formatBeijingTime(pt.t));
+        emit timeLocateRequested(key, pt.t, pt.lon, pt.lat, lbl);
+    });
+    return ch;
+}
+
+int TrackAnalysisWindow::seriesChartCount() const
+{
+    return std::count_if(m_seriesCharts.cbegin(), m_seriesCharts.cend(),
+                         [](TimeSeriesChart *chart) { return !chart->isHidden(); });
+}
+
+void TrackAnalysisWindow::updateSeriesVisibility()
+{
+    for (int i = 0; i < m_seriesCharts.size(); ++i) {
+        TimeSeriesChart *chart = m_seriesCharts.at(i);
+        if (i >= m_chartData.size()) {
+            chart->clear();
+            chart->hide();
+            continue;
+        }
+        ChartData &data = m_chartData[i];
+        QVector<TimeSeriesChart::Series> visible;
+        int mask = 0;
+        for (int j = 0; j < data.series.size(); ++j) {
+            QCheckBox *control = data.controls.value(j);
+            if ((!control || control->isChecked()) && !data.series.at(j).pts.isEmpty()) {
+                visible.append(data.series.at(j));
+                mask |= 1 << j;
+            }
+        }
+        if (mask != data.visibleMask) {
+            const double lo = chart->viewMinX(), hi = chart->viewMaxX();
+            chart->setSeries(visible);
+            if (mask && data.visibleMask > 0)
+                chart->setXRange(lo, hi);
+            chart->setVisible(mask != 0);
+            data.visibleMask = mask;
+        }
+    }
+}
+
 void TrackAnalysisWindow::rebuildSeriesCharts()
 {
-    for (TimeSeriesChart *ch : qAsConst(m_seriesCharts)) {
-        m_chartsLay->removeWidget(ch);
-        delete ch;
-    }
-    m_seriesCharts.clear();
-
-    if (!m_store || m_trackCombo->currentIndex() < 0) {
+    const int ti = m_store ? m_store->indexOf(m_trackCombo->currentData().toString()) : -1;
+    if (ti < 0) {
+        m_seriesTrack = Track();
+        m_chartData.clear();
+        updateSeriesVisibility();
         m_seriesSummary->setText(QStringLiteral("暂无航迹数据。"));
         return;
     }
-    const QString key = m_trackCombo->currentData().toString();
-    const int ti = m_store->indexOf(key);
-    if (ti < 0)
+    const Track &t = m_store->tracks().at(ti);
+    // Qt 点列隐式共享；保存所选航迹的快照即可区分无关航迹变动与本航迹补点。
+    if (t.key() == m_seriesTrack.key() && t.flightNo == m_seriesTrack.flightNo &&
+        t.points.isSharedWith(m_seriesTrack.points) && t.rawPoints.isSharedWith(m_seriesTrack.rawPoints) &&
+        t.predPoints.isSharedWith(m_seriesTrack.predPoints))
         return;
-    const Track &t = m_store->tracks()[ti];
+    m_seriesTrack = t;
+    m_chartData.clear();
     const bool isRadar = (t.source == TrackSource::Radar || t.source == TrackSource::RadarRaw);
     m_chkSmooth->setEnabled(isRadar);
     m_chkAssc->setEnabled(isRadar && t.hasRawPoints());
     m_chkPred->setEnabled(isRadar && t.hasPredPoints());
     m_chkResiduals->setEnabled(isRadar && t.hasRawPoints() && (t.hasPredPoints() || !t.points.isEmpty()));
 
-    auto addChart = [&](const QString &title, const QString &unit, const QVector<TimeSeriesChart::Series> &list) {
-        bool any = false;
-        for (const auto &s : list)
-            if (!s.pts.isEmpty())
-                any = true;
-        if (!any)
-            return;
-        TimeSeriesChart *ch = new TimeSeriesChart;
-        ch->setTitle(title, unit);
-        ch->setSeries(list);
-        ch->setCursorTime(m_replayMs, m_replayActive);
-        m_chartsLay->insertWidget(m_chartsLay->count() - 1, ch);
-        m_seriesCharts.append(ch);
-        connect(ch, &TimeSeriesChart::xRangeChanged, this, [this, ch](double lo, double hi) {
-            syncChartsXRange(m_seriesCharts, ch, lo, hi);
-        });
-        connect(ch, &TimeSeriesChart::hoverTimeChanged, this, [this, ch](qint64 ms, bool valid) {
-            syncChartsHover(m_seriesCharts, ch, ms, valid);
-        });
-        connect(ch, &TimeSeriesChart::timePicked, this, [this, key](qint64 ms) {
-            emit replaySeekRequested(ms);
-            if (!m_store)
-                return;
-            const int idx = m_store->indexOf(key);
-            if (idx < 0)
-                return;
-            const Track &tr = m_store->tracks()[idx];
-            if (tr.points.isEmpty())
-                return;
-            // 找最近采样点并在地图定位准星
-            int best = 0;
-            qint64 bestD = std::llabs(tr.points[0].t - ms);
-            for (int k = 1; k < tr.points.size(); ++k) {
-                const qint64 d = std::llabs(tr.points[k].t - ms);
-                if (d < bestD) {
-                    bestD = d;
-                    best = k;
-                }
-            }
-            const TrackPoint &pt = tr.points[best];
-            const QString lbl = QStringLiteral("%1  %2").arg(tr.flightNo.isEmpty() ? tr.id : tr.flightNo,
-                                                             formatBeijingTime(pt.t));
-            emit timeLocateRequested(key, pt.t, pt.lon, pt.lat, lbl);
-        });
+    auto addChart = [&](const QString &title, const QString &unit, const QVector<TimeSeriesChart::Series> &list,
+                        const QVector<QCheckBox *> &controls) {
+        const int i = m_chartData.size();
+        TimeSeriesChart *chart = i < m_seriesCharts.size() ? m_seriesCharts.at(i) : createSeriesChart();
+        chart->setTitle(title, unit);
+        chart->setCursorTime(m_replayMs, m_replayActive);
+        chart->setLinkedHoverTime(0, false);
+        m_chartData.append(ChartData{list, controls, -1});
     };
 
     if (isRadar) {
-        const bool showS = m_chkSmooth->isChecked();
-        const bool showA = m_chkAssc->isChecked() && t.hasRawPoints();
-        const bool showP = m_chkPred->isChecked() && t.hasPredPoints();
+        const QVector<QCheckBox *> pointSources{m_chkSmooth, m_chkPred, m_chkAssc};
 
         auto makeTri = [&](std::function<double(const TrackPoint &, int)> ex) {
             QVector<TimeSeriesChart::Series> list;
-            if (showS) list.append({ QStringLiteral("平滑"), kColSmooth, TimeSeriesChart::SeriesStyle::SolidLine, buildSeriesPts(t.points, ex) });
-            if (showP) list.append({ QStringLiteral("预测"), kColPred, TimeSeriesChart::SeriesStyle::DashLine, buildSeriesPts(t.predPoints, ex) });
-            if (showA) list.append({ QStringLiteral("关联"), kColAssc, TimeSeriesChart::SeriesStyle::Dots, buildSeriesPts(t.rawPoints, ex) });
+            list.append({ QStringLiteral("平滑"), kColSmooth, TimeSeriesChart::SeriesStyle::SolidLine, buildSeriesPts(t.points, ex) });
+            list.append({ QStringLiteral("预测"), kColPred, TimeSeriesChart::SeriesStyle::DashLine, buildSeriesPts(t.predPoints, ex) });
+            list.append({ QStringLiteral("关联"), kColAssc, TimeSeriesChart::SeriesStyle::Dots, buildSeriesPts(t.rawPoints, ex) });
             return list;
         };
 
         addChart(QStringLiteral("斜距 prange"), QStringLiteral("km/m"),
-                 makeTri([](const TrackPoint &p, int) { return double(p.prange); }));
+                 makeTri([](const TrackPoint &p, int) { return double(p.prange); }), pointSources);
         addChart(QStringLiteral("方位 paz"), QStringLiteral("°"),
-                 makeTri([](const TrackPoint &p, int) { return double(p.paz); }));
+                 makeTri([](const TrackPoint &p, int) { return double(p.paz); }), pointSources);
         addChart(QStringLiteral("径向速度 pvr"), QStringLiteral("m/s"),
-                 makeTri([](const TrackPoint &p, int) { return double(p.pvr); }));
+                 makeTri([](const TrackPoint &p, int) { return double(p.pvr); }), pointSources);
         addChart(QStringLiteral("信噪比 SNR"), QStringLiteral("dB"),
                  QVector<TimeSeriesChart::Series>{
                      { QStringLiteral("关联 SNR"), kColAssc, TimeSeriesChart::SeriesStyle::SolidLine,
                        buildSeriesPts(t.hasRawPoints() ? t.rawPoints : t.points,
                                       [](const TrackPoint &p, int) { return double(p.snr); }) }
-                 });
+                 }, {});
 
         // 帧间隔 Δt（检查丢帧/断航）
         auto dtSeries = [&](const QVector<TrackPoint> &pts, const QString &name, const QColor &col,
@@ -507,12 +556,12 @@ void TrackAnalysisWindow::rebuildSeriesCharts()
             return TimeSeriesChart::Series{ name, col, style, v };
         };
         QVector<TimeSeriesChart::Series> dtList;
-        if (showS) dtList.append(dtSeries(t.points, QStringLiteral("平滑 Δt"), kColSmooth, TimeSeriesChart::SeriesStyle::SolidLine));
-        if (showA) dtList.append(dtSeries(t.rawPoints, QStringLiteral("关联 Δt"), kColAssc, TimeSeriesChart::SeriesStyle::Dots));
-        addChart(QStringLiteral("采样间隔 Δt"), QStringLiteral("s"), dtList);
+        dtList.append(dtSeries(t.points, QStringLiteral("平滑 Δt"), kColSmooth, TimeSeriesChart::SeriesStyle::SolidLine));
+        dtList.append(dtSeries(t.rawPoints, QStringLiteral("关联 Δt"), kColAssc, TimeSeriesChart::SeriesStyle::Dots));
+        addChart(QStringLiteral("采样间隔 Δt"), QStringLiteral("s"), dtList, {m_chkSmooth, m_chkAssc});
 
         // 预测新息残差
-        if (m_chkResiduals->isChecked() && t.hasRawPoints()) {
+        if (t.hasRawPoints()) {
             const QVector<trackanalysis::FilterResidualPoint> res = trackanalysis::computeFilterResiduals(t);
             if (!res.isEmpty()) {
                 QVector<QPointF> gPred, gSmooth, drPts;
@@ -528,11 +577,11 @@ void TrackAnalysisWindow::rebuildSeriesCharts()
                          QVector<TimeSeriesChart::Series>{
                              { QStringLiteral("预测新息"), kColRes, TimeSeriesChart::SeriesStyle::SolidLine, gPred },
                              { QStringLiteral("平滑残差"), kColSmooth, TimeSeriesChart::SeriesStyle::DashLine, gSmooth }
-                         });
+                         }, {m_chkResiduals, m_chkResiduals});
                 addChart(QStringLiteral("距离新息 Δprange (关联 - 预测)"), QStringLiteral("km/m"),
                          QVector<TimeSeriesChart::Series>{
                              { QStringLiteral("Δprange"), kColPred, TimeSeriesChart::SeriesStyle::SolidLine, drPts }
-                         });
+                         }, {m_chkResiduals});
             }
         }
         m_seriesSummary->setText(
@@ -546,27 +595,30 @@ void TrackAnalysisWindow::rebuildSeriesCharts()
             };
         };
         addChart(QStringLiteral("气压高度"), QStringLiteral("ft"),
-                 mk(QStringLiteral("Alt"), kColSmooth, [](const TrackPoint &p, int) { return double(p.alt) / 0.3048; }));
+                 mk(QStringLiteral("Alt"), kColSmooth, [](const TrackPoint &p, int) { return double(p.alt) / 0.3048; }), {});
         addChart(QStringLiteral("地速"), QStringLiteral("kt"),
-                 mk(QStringLiteral("Speed"), kColAssc, [](const TrackPoint &p, int) { return double(p.speed); }));
+                 mk(QStringLiteral("Speed"), kColAssc, [](const TrackPoint &p, int) { return double(p.speed); }), {});
         addChart(QStringLiteral("航向"), QStringLiteral("°"),
-                 mk(QStringLiteral("Heading"), kColPred, [](const TrackPoint &p, int) { return double(p.heading); }));
+                 mk(QStringLiteral("Heading"), kColPred, [](const TrackPoint &p, int) { return double(p.heading); }), {});
         addChart(QStringLiteral("垂直率"), QStringLiteral("ft/min"),
-                 mk(QStringLiteral("VRate"), kColRes, [](const TrackPoint &p, int) { return double(p.vrate); }));
+                 mk(QStringLiteral("VRate"), kColRes, [](const TrackPoint &p, int) { return double(p.vrate); }), {});
         m_seriesSummary->setText(
             QStringLiteral("ADS-B %1 (%2) | %3 点 | 时间 %4 ~ %5（左键拖选缩放，双击还原，点击联动地图与回放）")
                 .arg(t.flightNo.isEmpty() ? t.id : t.flightNo, t.id).arg(t.points.size())
                 .arg(formatBeijingTime(t.minTime()), formatBeijingTime(t.maxTime())));
     }
+    updateSeriesVisibility();
 }
 
 void TrackAnalysisWindow::runComparison()
 {
-    m_lastCompare = trackanalysis::TrackCompareResult();
-    for (TimeSeriesChart *ch : qAsConst(m_cmpCharts))
-        ch->clear();
-
     if (!m_store || m_cmpTrackA->currentIndex() < 0 || m_cmpTrackB->currentIndex() < 0) {
+        m_compareGapMs = -1;
+        m_comparePointsA.clear();
+        m_comparePointsB.clear();
+        m_lastCompare = trackanalysis::TrackCompareResult();
+        for (TimeSeriesChart *ch : qAsConst(m_cmpCharts))
+            ch->clear();
         m_cmpSummary->setText(QStringLiteral("请选择基准航迹 A 与待测航迹 B。"));
         emitCompareOverlay();
         return;
@@ -583,6 +635,16 @@ void TrackAnalysisWindow::runComparison()
     const QVector<TrackPoint> &ptsB = tB.pointsForMode(mB);
     const qint64 gapMs = qint64(m_maxGapSpin->value()) * 1000LL;
 
+    if (m_compareGapMs == gapMs && m_compareKeyA == tA.key() && m_compareKeyB == tB.key() &&
+        m_comparePointsA.isSharedWith(ptsA) && m_comparePointsB.isSharedWith(ptsB))
+        return;
+    m_compareGapMs = gapMs;
+    m_compareKeyA = tA.key();
+    m_compareKeyB = tB.key();
+    m_comparePointsA = ptsA;
+    m_comparePointsB = ptsB;
+    for (TimeSeriesChart *ch : qAsConst(m_cmpCharts))
+        ch->clear();
     m_lastCompare = trackanalysis::compareTracks(ptsA, ptsB, gapMs);
     if (!m_lastCompare.timeOverlapped) {
         m_cmpSummary->setText(
