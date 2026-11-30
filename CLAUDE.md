@@ -168,13 +168,27 @@ Win7 老驱动会回退到 ANGLE（D3D11/D3D9）或软件渲染（opengl32sw）�
 
 ### 每次改动后的验证
 
-1. `bash scripts/build_win7.sh`：用 7.3 重编、部署到 `build/win7/release` 并跑 `--selftest`，必须 `RESULT OK`。
-2. 在 `build/win7/release` 下分别用默认、`QT_OPENGL=angle`、`QT_OPENGL=software`、`QT_OPENGL=angle QT_ANGLE_PLATFORM=d3d9` 跑 `./RadarView.exe --selftest`，都要 `RESULT OK` 且 GL 错误数为 0。
-3. 航迹/回放自检（同样四种渲染模式）：`./RadarView.exe --tracktest "D:/Desktop/RadarView_BiuldByTauri/2026-04-27 09-30-00.csv" "D:/Desktop/RadarView_BiuldByTauri/track_20251210175946.mat"`，看 `tracktest.log`。纯解析自检用 `--parsetest <csv> <mat>`，看 `parsetest.log`。
+1. `bash scripts/build_win7.sh`：用 7.3 重编、部署到 `build/win7/release` 并跑 `--selftest`。编译、部署须成功，自检按第 2 条验收。
+2. 在 `build/win7/release` 下分别用默认、`QT_OPENGL=angle`、`QT_OPENGL=software`、`QT_OPENGL=angle QT_ANGLE_PLATFORM=d3d9` 直接执行 `./RadarView.exe --selftest`。每次都须正常显示窗口，运行后核对当次 `selftest.log`。
+   - 有瓦片时须 `RESULT OK` 且 `glErrors=0`。当前瓦片来源 `D:/Desktop/RadarView_BiuldByTauri` 已不存在。仅当确认 `build/win7/release/tiles/` 为空时，允许 `FAIL 已加载瓦片：` 和 `FAIL 拉近后绘制层级 N（瓦片最大 -1，期望 ≥ -1）`（N 为实际层级）。除这两条外必须全部 PASS，且 `glErrors=0`。
+   - 禁止隐藏窗口跑自检（如 `Start-Process -WindowStyle Hidden`）。隐藏窗口时 GL 无实际绘制，可出现 `FAIL 套索：叠加层画出 0 个顶点` 或 `FAIL 地图上画出距离圆 0 个`。隐藏运行的结果无效，须正常显示窗口重跑，这两项均须 PASS。
+3. 航迹/回放自检（同样四种渲染模式）：用实际数据路径执行 `./RadarView.exe --tracktest "<adsb.csv>" "<track_*.mat>"`，看 `tracktest.log`。纯解析自检用 `--parsetest <csv> <mat>`，看 `parsetest.log`。
 4. 点迹可视化自检：`./RadarView.exe --pointtest "<detPoint 目录或文件>" --track "<track_*.mat>"`、`./RadarView.exe --dbtest`（数据库 v2→v6 迁移与重导补列）与 `./RadarView.exe --statecheck`（状态持久化与旧目录迁移），均须 `RESULT OK`，分别看 `pointtest.log` / `dbtest.log` / `statecheck.log`。
-5. `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check_win7_compat.ps1`：检查所有 exe/dll 的导入表，必须全部 `[OK]`。
-6. Linux（有 CentOS/RHEL 7 环境时）：`bash scripts/build_linux.sh`，会编译、部署、跑 `--selftest`，并检查产物不依赖高于 GLIBC_2.17 / GLIBCXX_3.4.19 的符号。软件渲染用 `LIBGL_ALWAYS_SOFTWARE=1` 再跑一遍。
-7. 最终确认需在 Win7 SP1 x64 虚拟机和 CentOS/RHEL 7.6 虚拟机里分别运行整包。
+5. 涉及 UI 交互、刷新链路或渲染路径的改动，合并前在 `build/win7/release` 下用默认 OpenGL 执行一次 `./RadarView.exe --perftest <track.mat> <detPointDir> [adsb.csv]`（CSV 可省略）。查看 `perftest.log`：每个场景一行 `PERF <场景> sync=<ms> total=<ms>`，末尾有汇总表。用相同数据逐项对比同步耗时（sync）和总耗时（total）。
+
+   修复前基线（2026-11-30，`ed81337`）：默认 OpenGL，2154 条航迹、60 帧点迹、14812 点。优化完成后用同条件实测值更新相应条目，并在条目旁注明日期与对应提交。
+
+   | 场景 | 基线 sync / total (ms) |
+   |---|---|
+   | `diag.open_panel` | 28250 / 28938 |
+   | `analysis.first_open` | 3552 / 3728 |
+   | `analysis.reopen` | 434 / 524 |
+   | `point3d.continuity_recompute` | 289 / 396 |
+   | `filters.reset_all` | 73 / 115 |
+
+6. `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check_win7_compat.ps1`：检查所有 exe/dll 的导入表，必须全部 `[OK]`。
+7. Linux（有 CentOS/RHEL 7 环境时）：`bash scripts/build_linux.sh`，会编译、部署、跑 `--selftest`，并检查产物不依赖高于 GLIBC_2.17 / GLIBCXX_3.4.19 的符号。软件渲染用 `LIBGL_ALWAYS_SOFTWARE=1` 再跑一遍。
+8. 最终确认需在 Win7 SP1 x64 虚拟机和 CentOS/RHEL 7.6 虚拟机里分别运行整包。
 
 ### Git 提交与推送（已获用户长期授权）
 
