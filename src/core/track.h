@@ -38,6 +38,7 @@ struct TrackPoint {
 };
 
 struct Track {
+    quint64 storeRevision = 0; // 进程内版本，由 TrackStore 在添加或合并时赋值
     QString id;              // ADS-B: ICAO 地址；雷达: RADAR-0001 / RAW-0001
     TrackSource source = TrackSource::Adsb;
     QString fileName;        // 导入文件名（雷达为显示名称）

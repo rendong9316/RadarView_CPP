@@ -5,6 +5,8 @@
 #include "diagnosticspanel.h"
 #include "globewidget.h"
 #include "mainwindow.h"
+#include "managepanel.h"
+#include "point3dadvancedpanel.h"
 #include "point3dwindow.h"
 #include "radarsite.h"
 #include "replaycontroller.h"
@@ -211,12 +213,16 @@ void runDebugTest(MainWindow *w, const QString &mat, const QString &detDir, cons
                     check(dp->isVisible() && afterOpen == beforeOpen + 1,
                           QStringLiteral("Phase 4 首次打开只刷新一次（%1 → %2，耗时 %3 ms）")
                               .arg(beforeOpen).arg(afterOpen).arg(openTimer.elapsed()));
+                    w->closeSidebar();
+                    w->activatePanel(PanelId::Diagnostics);
+                    QCoreApplication::processEvents();
+                    check(dp->refreshCount() == afterOpen,
+                          QStringLiteral("数据源和内容版本未变，重开诊断沿用结果"));
 
                     RadarSiteStore *rs = w->radarSites();
                     const bool ppiVisible = rs->ppiVisible();
-                    emit pwin->dataChanged(); // 排队后立即收起，回调也须检查可见性
+                    rs->setPpiVisible(!ppiVisible); // 排队后立即收起，回调也须检查可见性
                     w->closeSidebar();
-                    rs->setPpiVisible(!ppiVisible);
                     emit pwin->dataChanged();
                     rs->setPpiVisible(ppiVisible);
                     QCoreApplication::processEvents();
@@ -515,15 +521,61 @@ void runDebugTest(MainWindow *w, const QString &mat, const QString &detDir, cons
                                         check(orphanDrawn > 0,
                                               QStringLiteral("Phase 4 漏批点迹链叠加绘制图元=%1").arg(orphanDrawn));
 
-                                        // 恢复清理并核验全程零 GL 错误
+                                        const int beforeContinuity = dp->refreshCount();
+                                        Point3dAdvancedPanel *advanced = pwin->findChild<Point3dAdvancedPanel *>();
+                                        ContinuityConfig cfg = advanced->continuityConfig();
+                                        cfg.rangeScale = 30.0;
+                                        cfg.dopplerScale = 3.0;
+                                        cfg.azimuthScale = 2.0;
+                                        emit advanced->continuityConfigChanged(cfg);
+                                        QCoreApplication::processEvents();
+                                        const auto expected = trackdiag::findOrphanDetClusters(*pwin->dataset(), *store, w->diagBundle());
+                                        bool same = dp->orphanClusterCount() == expected.size();
+                                        for (int i = 0; same && i < expected.size(); ++i)
+                                            same = dp->orphanClusters().at(i).framePointIndices == expected.at(i).framePointIndices;
+                                        check(dp->refreshCount() == beforeContinuity + 1 && same,
+                                              QStringLiteral("连续性重算刷新一次，漏批链与新数据一致（%1 条）").arg(expected.size()));
+
                                         g->clearDiagnosticsOverlay();
                                         w->isolateTrack(-1);
-                                        layer->setMutedTracks(QSet<int>());
                                         w->closeSidebar();
-                                        pwin->close();
-                                        check(g->glErrorCount() == 0,
-                                              QStringLiteral("全程 OpenGL 错误数=%1").arg(g->glErrorCount()));
-                                        finish();
+                                        auto mutedKeys = [store, layer]() {
+                                            QSet<QString> keys;
+                                            for (int i : layer->mutedTracks()) {
+                                                if (i >= 0 && i < store->size())
+                                                    keys.insert(store->tracks().at(i).key());
+                                            }
+                                            return keys;
+                                        };
+                                        const QSet<QString> beforeDelete = mutedKeys();
+                                        const int beforeChanges = dp->refreshCount();
+                                        QString unrelated;
+                                        for (const Track &tr : store->tracks()) {
+                                            if (!beforeDelete.contains(tr.key())) {
+                                                unrelated = tr.key();
+                                                break;
+                                            }
+                                        }
+                                        w->manageState()->softDelete(QStringList() << unrelated, QStringLiteral("诊断自检"));
+                                        check(!unrelated.isEmpty() && store->indexOf(unrelated) < 0
+                                                  && !beforeDelete.isEmpty() && mutedKeys() == beforeDelete,
+                                              QStringLiteral("隐藏期间删除非灰显航迹，原 %1 条灰显键保持一致").arg(beforeDelete.size()));
+                                        QObject::connect(w, &MainWindow::importFinished, w, [=](bool imported, const QString &) {
+                                            trackdiag::FalseTrackConfig applied;
+                                            applied.minQuality = 0.5;
+                                            QSet<QString> expectedKeys;
+                                            for (const auto &it : trackdiag::evaluateFalseTracks(*store, w->diagBundle(), applied))
+                                                if (it.filteredOut)
+                                                    expectedKeys.insert(it.trackKey);
+                                            check(imported && expectedKeys.size() > beforeDelete.size() && mutedKeys() == expectedKeys
+                                                      && dp->refreshCount() == beforeChanges,
+                                                  QStringLiteral("隐藏期间导入航迹，灰显补齐为 %1 条且未刷新诊断表").arg(expectedKeys.size()));
+                                            pwin->close();
+                                            check(g->glErrorCount() == 0,
+                                                  QStringLiteral("全程 OpenGL 错误数=%1").arg(g->glErrorCount()));
+                                            finish();
+                                        });
+                                        w->importFile(TrackSource::Radar, mat, QStringLiteral("灰显回归"));
                                     });
                                 });
                             });

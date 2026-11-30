@@ -372,7 +372,7 @@ MainWindow::MainWindow(QWidget *parent)
             [this](const trackdiag::TrackDiagBundle &bundle) {
                 m_diagBundle.merge(bundle);
                 if (m_diagPanel)
-                    m_diagPanel->setDiagBundle(&m_diagBundle);
+                    m_diagPanel->diagBundleMerged(bundle);
             });
     connect(m_radarSites, &RadarSiteStore::changed, this, [this]() {
         if (m_radarPpiAction) {
@@ -424,14 +424,13 @@ MainWindow::MainWindow(QWidget *parent)
         m_filterPanel->setDataRange(m_store.minTime(), m_store.maxTime());
         if (m_store.size() == 0)
             m_diagBundle.clear();
-        // 航迹增删可能重排索引，清除旧的桥接与静音标记。
+        // 波门和桥接引用旧索引；地图灰显由诊断面板按航迹键重新映射。
         m_globe->clearDiagnosticsOverlay();
-        m_globe->trackLayer()->setMutedTracks(QSet<int>());
         applyDisplay();
         if (m_analysisWin)
             m_analysisWin->refreshTracks();
         if (m_diagPanel)
-            m_diagPanel->invalidate();
+            m_diagPanel->tracksChanged();
     });
     connect(m_manage, &ManageState::displayChanged, this, &MainWindow::applyDisplay);
     connect(m_managePanel, &ManagePanel::viewPointsRequested, this, [this](const QString &key) {
@@ -604,7 +603,7 @@ void MainWindow::loadPersisted()
     refreshSources();
     applyDisplay();
     if (m_diagPanel)
-        m_diagPanel->invalidate();
+        m_diagPanel->tracksChanged();
     centerGlobeOnTracks(m_globe, m_store);
     // 上次退出时的视角优先于「自动定位到数据中心」
     restoreUiState();
@@ -778,7 +777,7 @@ void MainWindow::onTracksImported(int beforeCount, bool firstData)
     if (m_analysisWin)
         m_analysisWin->refreshTracks();
     if (m_diagPanel)
-        m_diagPanel->invalidate();
+        m_diagPanel->tracksChanged();
     m_globe->update();
 }
 
@@ -807,7 +806,7 @@ void MainWindow::syncDiagDetDataset()
         }
     }
     m_diagDetWin = best;
-    m_diagPanel->setDetDataset(best ? best->dataset() : nullptr);
+    m_diagPanel->setDetDataset(best ? best->dataset() : nullptr, best ? best->datasetRevision() : 0);
 }
 
 void MainWindow::loadDetPointsForDiagnostics()

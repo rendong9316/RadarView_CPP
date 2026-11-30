@@ -317,12 +317,39 @@ const trackdiag::TrackDiagBundle &DiagnosticsPanel::effectiveBundle() const
 void DiagnosticsPanel::setDiagBundle(const trackdiag::TrackDiagBundle *bundle)
 {
     m_bundle = bundle;
+    m_muteByKey.clear();
+    tracksChanged();
+}
+
+void DiagnosticsPanel::diagBundleMerged(const trackdiag::TrackDiagBundle &changes)
+{
+    // findMeta 还会按批号回退匹配，其他数据源中的同批航迹也需重新判定。
+    if (m_muteByKey.isEmpty()) {
+        invalidate();
+        return;
+    }
+    QSet<int> batches;
+    for (const auto &meta : changes.metas)
+        batches.insert(meta.batchNo);
+    for (const Track &tr : m_store->tracks()) {
+        if (batches.contains(point3dBatchNo(tr)) || changes.metas.contains(tr.key()))
+            m_muteByKey.remove(tr.key());
+    }
     invalidate();
 }
 
-void DiagnosticsPanel::setDetDataset(const Point3dDataset *detData)
+void DiagnosticsPanel::tracksChanged()
 {
+    emitCurrentMutedTracks();
+    invalidate();
+}
+
+void DiagnosticsPanel::setDetDataset(const Point3dDataset *detData, quint64 revision)
+{
+    if (m_detData == detData && m_detRevision == revision)
+        return;
     m_detData = detData;
+    m_detRevision = revision;
     invalidate();
 }
 
@@ -1002,6 +1029,10 @@ void DiagnosticsPanel::invalidate()
 
 void DiagnosticsPanel::invalidateSandbox()
 {
+    syncConfigFromSandbox();
+    m_muteByKey.clear();
+    if (!isVisible())
+        emitCurrentMutedTracks();
     if (m_dirty == Dirty::None)
         m_dirty = Dirty::Sandbox;
     scheduleRefresh();
@@ -1021,12 +1052,16 @@ void DiagnosticsPanel::scheduleRefresh()
 
 void DiagnosticsPanel::refreshIfVisible()
 {
-    if (!isVisible() || m_dirty == Dirty::None)
+    if (m_dirty == Dirty::None)
         return;
+    if (!isVisible()) {
+        if (m_muteByKey.isEmpty())
+            emitCurrentMutedTracks();
+        return;
+    }
     const Dirty dirty = m_dirty;
     m_dirty = Dirty::None;
     ++m_refreshCount;
-    syncConfigFromSandbox();
     recomputeFalseTracks();
     if (dirty == Dirty::All) {
         updateDetStatusUi();
@@ -1047,6 +1082,7 @@ void DiagnosticsPanel::syncConfigFromSandbox()
 
 void DiagnosticsPanel::recomputeFalseTracks()
 {
+    m_sandboxApplied = true;
     QString prevKey;
     if (m_selectedFalseRow >= 0 && m_selectedFalseRow < m_falseItems.size())
         prevKey = m_falseItems.at(m_selectedFalseRow).trackKey;
@@ -1056,7 +1092,9 @@ void DiagnosticsPanel::recomputeFalseTracks()
         m_falseItems = trackdiag::evaluateFalseTracks(*m_store, effectiveBundle(), m_falseCfg);
 
     int filteredCnt = 0;
+    m_muteByKey.clear();
     for (const trackdiag::FalseTrackItem &it : qAsConst(m_falseItems)) {
+        m_muteByKey.insert(it.trackKey, {m_store->tracks().at(it.trackIndex).storeRevision, it.filteredOut});
         if (it.filteredOut)
             ++filteredCnt;
     }
@@ -1134,12 +1172,26 @@ void DiagnosticsPanel::recomputeFalseTracks()
 
 void DiagnosticsPanel::emitCurrentMutedTracks()
 {
+    // 首次使用沙盒之前，导入数据不应自行启用地图灰显。
+    if (!m_sandboxApplied)
+        return;
     QSet<int> muted;
-    if (m_chkMuteFiltered && m_chkMuteFiltered->isChecked()) {
-        for (const trackdiag::FalseTrackItem &it : qAsConst(m_falseItems)) {
-            if (it.filteredOut && it.trackIndex >= 0)
-                muted.insert(it.trackIndex);
+    if (m_store && m_chkMuteFiltered->isChecked()) {
+        QHash<QString, MuteDecision> current;
+        current.reserve(m_store->size());
+        for (int i = 0; i < m_store->size(); ++i) {
+            const Track &tr = m_store->tracks().at(i);
+            if (m_falseCfg.filterOnlyRadar && tr.source == TrackSource::Adsb)
+                continue;
+            const QString key = tr.key();
+            auto cached = m_muteByKey.constFind(key);
+            const bool filtered = cached != m_muteByKey.constEnd() && cached->trackRevision == tr.storeRevision
+                ? cached->muted : trackdiag::isSandboxMuted(tr, effectiveBundle(), m_falseCfg);
+            current.insert(key, {tr.storeRevision, filtered});
+            if (filtered)
+                muted.insert(i);
         }
+        m_muteByKey.swap(current);
     }
     emit mutedTracksChanged(muted);
 }

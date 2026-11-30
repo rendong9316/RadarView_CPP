@@ -38,7 +38,9 @@ public:
     ~DiagnosticsPanel() override;
 
     void setDiagBundle(const trackdiag::TrackDiagBundle *bundle);
-    void setDetDataset(const Point3dDataset *detData);
+    void diagBundleMerged(const trackdiag::TrackDiagBundle &changes);
+    void setDetDataset(const Point3dDataset *detData, quint64 revision);
+    void tracksChanged();
     void invalidate();
 
     // ---- 供自检的查询与操作接口 ----
@@ -49,6 +51,7 @@ public:
     int brokenTrackCount() const;
     int fragmentPairCount() const;
     int orphanClusterCount() const;
+    const QVector<trackdiag::OrphanDetCluster> &orphanClusters() const { return m_orphanClusters; }
     int funnelFrameCount() const;
 
     void selectFalseRow(int row);
@@ -112,6 +115,7 @@ private:
     const RadarSiteStore *m_sites = nullptr;
     const trackdiag::TrackDiagBundle *m_bundle = nullptr;
     const Point3dDataset *m_detData = nullptr;
+    quint64 m_detRevision = 0;
     trackdiag::TrackDiagBundle m_emptyBundle;
     enum class Dirty { None, Sandbox, All };
     Dirty m_dirty = Dirty::All;
@@ -123,6 +127,12 @@ private:
 
     // ---- Tab 1：虚假航迹 ----
     trackdiag::FalseTrackConfig m_falseCfg;
+    struct MuteDecision {
+        quint64 trackRevision;
+        bool muted;
+    };
+    QHash<QString, MuteDecision> m_muteByKey;
+    bool m_sandboxApplied = false;
     QVector<trackdiag::FalseTrackItem> m_falseItems;
     int m_selectedFalseRow = -1;
     bool m_updatingSandbox = false;

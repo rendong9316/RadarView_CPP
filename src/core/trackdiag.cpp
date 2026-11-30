@@ -810,6 +810,129 @@ bool parseTrackDiagFromMat(const QString &matPath, const QString &displayName,
 //  1. 虚假航迹评估与门限试算沙盒
 // ---------------------------------------------------------------------------
 
+// 地图灰显与诊断表共享逐条门限判定；多径配对只影响表格评分。
+static FalseTrackItem evaluateSandboxTrack(const Track &tr, const TrackDiagBundle &bundle,
+                                           const FalseTrackConfig &cfg)
+{
+    const TrackDiagMeta *meta = bundle.findMeta(tr);
+    FalseTrackItem it;
+    it.trackKey = tr.key();
+    it.displayId = tr.id;
+
+    // 点数与关联率
+    if (meta && meta->valid && meta->totalPointCnt > 0)
+        it.totalCount = meta->totalPointCnt;
+    else
+        it.totalCount = tr.points.size();
+
+    if (meta && meta->valid && meta->asscPointCnt > 0) {
+        it.asscCount = meta->asscPointCnt;
+    } else if (tr.hasRawPoints()) {
+        it.asscCount = tr.rawPoints.size();
+    } else if (meta && !meta->asscFlags.isEmpty()) {
+        int c = 0;
+        for (int f : meta->asscFlags)
+            if (f != 0) ++c;
+        it.asscCount = c;
+    } else {
+        it.asscCount = tr.points.size();
+    }
+    it.asscRatio = it.totalCount > 0
+        ? qBound(0.0, double(it.asscCount) / double(it.totalCount), 1.0)
+        : 0.0;
+
+    // 连续丢点
+    if (meta && meta->valid)
+        it.succLoss = qMax(0, meta->succLossCnt);
+    else
+        it.succLoss = estimateSuccLoss(tr);
+
+    // 平均 SNR
+    it.meanSnr = computeMeanSnr(tr);
+
+    // 航程（若 MAT 中 travelLen>0 优先采用，否则按地理点列累计）
+    if (meta && meta->valid && meta->travelLenKm > 0.0)
+        it.travelLenKm = meta->travelLenKm;
+    else
+        it.travelLenKm = geoPathLengthKm(tr.points);
+
+    // 平均预测新息（无预测点时退化到平滑残差）
+    const QVector<trackanalysis::FilterResidualPoint> res = trackanalysis::computeFilterResiduals(tr);
+    if (!res.isEmpty()) {
+        double sumPred = 0.0, sumSmooth = 0.0;
+        int cntPred = 0, cntSmooth = 0;
+        for (const trackanalysis::FilterResidualPoint &r : res) {
+            if (r.hasPred && std::isfinite(r.predGeoErrKm)) {
+                sumPred += r.predGeoErrKm;
+                ++cntPred;
+            }
+            if (r.hasSmooth && std::isfinite(r.smoothGeoErrKm)) {
+                sumSmooth += r.smoothGeoErrKm;
+                ++cntSmooth;
+            }
+        }
+        if (cntPred > 0)
+            it.meanInnovKm = sumPred / double(cntPred);
+        else if (cntSmooth > 0)
+            it.meanInnovKm = sumSmooth / double(cntSmooth);
+    }
+
+    // 航迹质量与类型（无 meta 时优雅退化估算质量）
+    if (meta && meta->valid) {
+        it.quality = qBound(0.0, meta->quality, 1.0);
+        it.trackType = meta->trackType;
+    } else {
+        double estQ = 0.45 * it.asscRatio
+                    + 0.25 * qBound(0.0, double(it.asscCount) / 12.0, 1.0)
+                    + 0.15 * (1.0 - qBound(0.0, double(it.succLoss) / 8.0, 1.0));
+        if (std::isfinite(it.meanSnr))
+            estQ += 0.15 * qBound(0.0, (it.meanSnr - 5.0) / 15.0, 1.0);
+        else
+            estQ += 0.08;
+        it.quality = qBound(0.0, estQ, 1.0);
+        it.trackType = 0;
+    }
+
+    bool filtered = false;
+
+    if (it.quality < cfg.minQuality) {
+        filtered = true;
+        it.reasons << QStringLiteral("低质量");
+    }
+    if (it.asscRatio < cfg.minAsscRatio) {
+        filtered = true;
+        it.reasons << QStringLiteral("低关联率");
+    }
+    if (it.asscCount < cfg.minAsscPoints) {
+        filtered = true;
+        it.reasons << QStringLiteral("实测点不足");
+    }
+    if (it.succLoss > cfg.maxSuccLoss) {
+        filtered = true;
+        it.reasons << QStringLiteral("连续丢点");
+    }
+    if (std::isfinite(it.meanSnr) && it.meanSnr < cfg.minMeanSnrDb) {
+        filtered = true;
+        it.reasons << QStringLiteral("低SNR");
+    }
+    if (it.travelLenKm < cfg.minTravelKm) {
+        filtered = true;
+        it.reasons << QStringLiteral("短航程");
+    }
+    if (std::isfinite(it.meanInnovKm) && it.meanInnovKm > cfg.maxMeanInnovKm) {
+        filtered = true;
+        it.reasons << QStringLiteral("新息过大");
+    }
+    it.filteredOut = filtered;
+    return it;
+}
+
+bool isSandboxMuted(const Track &tr, const TrackDiagBundle &bundle, const FalseTrackConfig &cfg)
+{
+    return !(cfg.filterOnlyRadar && tr.source == TrackSource::Adsb)
+        && evaluateSandboxTrack(tr, bundle, cfg).filteredOut;
+}
+
 QVector<FalseTrackItem> evaluateFalseTracks(const TrackStore &store,
                                             const TrackDiagBundle &bundle,
                                             const FalseTrackConfig &cfg)
@@ -824,86 +947,8 @@ QVector<FalseTrackItem> evaluateFalseTracks(const TrackStore &store,
         if (cfg.filterOnlyRadar && tr.source == TrackSource::Adsb)
             continue;
 
-        const TrackDiagMeta *meta = bundle.findMeta(tr);
-        FalseTrackItem it;
+        FalseTrackItem it = evaluateSandboxTrack(tr, bundle, cfg);
         it.trackIndex = i;
-        it.trackKey = tr.key();
-        it.displayId = tr.id;
-
-        // 点数与关联率
-        if (meta && meta->valid && meta->totalPointCnt > 0)
-            it.totalCount = meta->totalPointCnt;
-        else
-            it.totalCount = tr.points.size();
-
-        if (meta && meta->valid && meta->asscPointCnt > 0) {
-            it.asscCount = meta->asscPointCnt;
-        } else if (tr.hasRawPoints()) {
-            it.asscCount = tr.rawPoints.size();
-        } else if (meta && !meta->asscFlags.isEmpty()) {
-            int c = 0;
-            for (int f : meta->asscFlags)
-                if (f != 0) ++c;
-            it.asscCount = c;
-        } else {
-            it.asscCount = tr.points.size();
-        }
-        it.asscRatio = it.totalCount > 0
-            ? qBound(0.0, double(it.asscCount) / double(it.totalCount), 1.0)
-            : 0.0;
-
-        // 连续丢点
-        if (meta && meta->valid)
-            it.succLoss = qMax(0, meta->succLossCnt);
-        else
-            it.succLoss = estimateSuccLoss(tr);
-
-        // 平均 SNR
-        it.meanSnr = computeMeanSnr(tr);
-
-        // 航程（若 MAT 中 travelLen>0 优先采用，否则按地理点列累计）
-        if (meta && meta->valid && meta->travelLenKm > 0.0)
-            it.travelLenKm = meta->travelLenKm;
-        else
-            it.travelLenKm = geoPathLengthKm(tr.points);
-
-        // 平均预测新息（无预测点时退化到平滑残差）
-        const QVector<trackanalysis::FilterResidualPoint> res = trackanalysis::computeFilterResiduals(tr);
-        if (!res.isEmpty()) {
-            double sumPred = 0.0, sumSmooth = 0.0;
-            int cntPred = 0, cntSmooth = 0;
-            for (const trackanalysis::FilterResidualPoint &r : res) {
-                if (r.hasPred && std::isfinite(r.predGeoErrKm)) {
-                    sumPred += r.predGeoErrKm;
-                    ++cntPred;
-                }
-                if (r.hasSmooth && std::isfinite(r.smoothGeoErrKm)) {
-                    sumSmooth += r.smoothGeoErrKm;
-                    ++cntSmooth;
-                }
-            }
-            if (cntPred > 0)
-                it.meanInnovKm = sumPred / double(cntPred);
-            else if (cntSmooth > 0)
-                it.meanInnovKm = sumSmooth / double(cntSmooth);
-        }
-
-        // 航迹质量与类型（无 meta 时优雅退化估算质量）
-        if (meta && meta->valid) {
-            it.quality = qBound(0.0, meta->quality, 1.0);
-            it.trackType = meta->trackType;
-        } else {
-            double estQ = 0.45 * it.asscRatio
-                        + 0.25 * qBound(0.0, double(it.asscCount) / 12.0, 1.0)
-                        + 0.15 * (1.0 - qBound(0.0, double(it.succLoss) / 8.0, 1.0));
-            if (std::isfinite(it.meanSnr))
-                estQ += 0.15 * qBound(0.0, (it.meanSnr - 5.0) / 15.0, 1.0);
-            else
-                estQ += 0.08;
-            it.quality = qBound(0.0, estQ, 1.0);
-            it.trackType = 0;
-        }
-
         items.append(it);
     }
 
@@ -969,45 +1014,13 @@ QVector<FalseTrackItem> evaluateFalseTracks(const TrackStore &store,
         }
     }
 
-    // 沙盒门限判定 + 综合疑点分计算
+    // 综合疑点分计算
     for (int idx = 0; idx < nItems; ++idx) {
         FalseTrackItem &it = items[idx];
-        bool filtered = false;
-
-        if (it.quality < cfg.minQuality) {
-            filtered = true;
-            it.reasons << QStringLiteral("低质量");
-        }
-        if (it.asscRatio < cfg.minAsscRatio) {
-            filtered = true;
-            it.reasons << QStringLiteral("低关联率");
-        }
-        if (it.asscCount < cfg.minAsscPoints) {
-            filtered = true;
-            it.reasons << QStringLiteral("实测点不足");
-        }
-        if (it.succLoss > cfg.maxSuccLoss) {
-            filtered = true;
-            it.reasons << QStringLiteral("连续丢点");
-        }
-        if (std::isfinite(it.meanSnr) && it.meanSnr < cfg.minMeanSnrDb) {
-            filtered = true;
-            it.reasons << QStringLiteral("低SNR");
-        }
-        if (it.travelLenKm < cfg.minTravelKm) {
-            filtered = true;
-            it.reasons << QStringLiteral("短航程");
-        }
-        if (std::isfinite(it.meanInnovKm) && it.meanInnovKm > cfg.maxMeanInnovKm) {
-            filtered = true;
-            it.reasons << QStringLiteral("新息过大");
-        }
         if (isWeakMultipath.at(idx))
             it.reasons << QStringLiteral("多径镜像");
         if (it.trackType == 7 && !it.reasons.contains(QStringLiteral("已消亡")))
             it.reasons << QStringLiteral("已消亡");
-
-        it.filteredOut = filtered;
 
         double s = 0.0;
         s += (1.0 - it.quality) * 32.0;

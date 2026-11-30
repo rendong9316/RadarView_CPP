@@ -1147,6 +1147,7 @@ void Point3dWindow::onImportDone()
     }
 
     m_data = job->dataset();
+    ++m_datasetRevision;
     setPlaying(false);
     m_canvas->setDataset(&m_data);
     m_pinnedBatch = -1;
@@ -1243,10 +1244,12 @@ void Point3dWindow::recomputeContinuityNow(const ContinuityConfig &cfg)
         return;
     QApplication::setOverrideCursor(Qt::WaitCursor);
     computeContinuity(m_data.frames, cfg);
+    ++m_datasetRevision;
     QApplication::restoreOverrideCursor();
     m_canvas->update();
     m_status->setText(QStringLiteral("连续性参数已按新设置重算"));
     updateStatus();
+    emit dataChanged();
 }
 
 // 顶部「设置」「高级」：展开对应页；再点同一个按钮或 show=false 时收起
