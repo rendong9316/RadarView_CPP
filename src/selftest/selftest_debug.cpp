@@ -149,6 +149,55 @@ static void testTrackCacheLifetime(GlobeWidget *g, const std::function<void(bool
     check(pick() == -1 && !layer.pickPointDot(mvp, eye, size, end, 0, &index)
               && layer.cachedPickTrackCount() == 0 && layer.liveGeometryBuffers() == 0,
           QStringLiteral("清空后航迹与点拾取均为空，拾取缓存和几何 VBO 归零"));
+    const quint64 published = layer.builtVersion();
+    const quint64 builds = layer.staticRebuildCount();
+    const quint64 dotUploads = layer.pointDotUploadCount();
+    layer.setReplay(false, 0);
+    // 第一批线段已上传，故障落在点迹上传；下一帧重试则落在线段上传。
+    layer.setForceUploadFailureForTest(true, 1);
+    store.addTracks({late});
+    layer.setPointDotTracks({0});
+    draw();
+    check(layer.needsUploadRetry() && !centerLit() && layer.segmentCount() == 0
+              && layer.visibleTrackCount() == 0 && layer.pointDotCount() == 0 && pick() < 0
+              && layer.liveGeometryBuffers() == 0 && layer.builtVersion() == published
+              && layer.staticRebuildCount() == builds && layer.pointDotUploadCount() == dotUploads,
+          QStringLiteral("上传失败：无批次、像素、拾取及上传计数，已发布版本保留"));
+    draw();
+    check(!layer.needsUploadRetry() && layer.liveGeometryBuffers() == 0 && layer.builtVersion() == published,
+          QStringLiteral("连续两次失败后停止申请重绘"));
+    layer.setForceUploadFailureForTest(false);
+    draw();
+    check(centerLit() && layer.segmentCount() > 0 && layer.pointDotCount() == 2 && pick() == 0
+              && layer.builtVersion() == store.version() && layer.staticRebuildCount() == builds + 1
+              && layer.pointDotUploadCount() == dotUploads + 1 && layer.liveGeometryBuffers() == 2,
+          QStringLiteral("解除注入后首帧恢复批次、像素、点迹、拾取和版本"));
+
+    const quint64 recovered = layer.builtVersion();
+    layer.setForceUploadFailureForTest(true);
+    store.addTracks({early});
+    draw();
+    check(centerLit() && pick() == 0 && layer.visibleTrackCount() == 1 && layer.pointDotCount() == 2
+              && layer.builtVersion() == recovered && layer.staticRebuildCount() == builds + 1,
+          QStringLiteral("新组上传失败时已就绪组仍可绘制、拾取且未重传"));
+    layer.setForceUploadFailureForTest(false);
+
+    // 离屏轨迹建立跨年原点；每次测试的可见线段只走 1 ms，避免插值头部经过中点。
+    const qint64 boundary = jan2025 + (1LL << 35);
+    for (int offset : {0, 1}) {
+        store.clear();
+        Track sample = track(late.fileName, boundary + offset - 1);
+        sample.points[1].t = boundary + offset;
+        store.addTracks({sameFile, sample});
+        layer.setPointDotTracks({});
+        layer.setReplay(true, sample.points.first().t);
+        draw();
+        const bool before = centerLit();
+        layer.setReplay(true, sample.points.last().t);
+        draw();
+        check(!before && centerLit(), QStringLiteral("跨年块边界 %1 → %2 ms 相邻帧像素可区分")
+                  .arg(offset - 1).arg(offset));
+    }
     check(gl->glGetError() == GL_NO_ERROR, QStringLiteral("跨年回放专项 GL 错误数 0"));
     layer.cleanup();
 }

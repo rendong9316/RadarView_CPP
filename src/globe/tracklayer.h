@@ -121,6 +121,8 @@ public:
     QString shaderLog() const { return m_log; }
     bool isReady() const { return m_lineProg && m_dotProg; }
     int segmentCount() const { return m_segments; }   // 已上传的静态线段数
+    bool needsUploadRetry() const { return m_uploadRetry; }
+    void setForceUploadFailureForTest(bool on, int successfulUploads = 0);
     quint64 builtVersion() const { return m_builtVersion; }
     quint64 staticRebuildCount() const { return m_staticRebuilds; } // 累计重建的文件组数
     quint64 groupRebuildCount(const QString &key) const { return m_groupRebuilds.value(key); }
@@ -151,6 +153,9 @@ private:
         float alpha = 0.88f;
         float radiusPx = 6.0f;
         bool visible = true;
+        bool ready = false;
+        int uploadFailures = 0;
+        QVector<int> dotSlots;         // 此组要发布的点迹，含等待上传项
         QVector<int> members;          // 组内顺序与 pieces 一一对应
         QVector<QVector<Piece>> pieces;
         QVector<Batch> batches;        // Piece::batch 是组内下标
@@ -171,9 +176,12 @@ private:
     const QVector<TrackPoint> &trackPoints(const Track &t) const { return t.pointsForMode(m_radarMode); }
 
     void syncStaticGroups();
-    void rebuildGroup(Group &group);
+    void uploadPendingGroups();
+    bool rebuildGroup(Group &group);
     void releaseBatches(Group &group);
-    GLuint createGeometryBuffer();
+    bool uploadBuffer(GLuint &buffer, GLenum target, const void *data, qintptr bytes, GLenum usage);
+    GLuint uploadGeometry(const void *data, qintptr bytes);
+    bool ensureQuadIndices();
     void deleteGeometryBuffer(GLuint vbo);
     const QVector<Piece> &trackPieces(int i) const { return m_groups[m_trackGroup[i]].pieces[m_trackSlot[i]]; }
     void rebuildDynamic();
@@ -193,6 +201,10 @@ private:
     bool m_sceneGcj = false;
     RadarPointMode m_radarMode = RadarPointMode::Smooth;
     const TrackStore *m_store = nullptr;
+    bool m_uploadRetry = false, m_groupsPending = true;
+    int m_uploadsBeforeFailure = -1;
+    int m_indexFailures = 0, m_dynamicFailures = 0;
+    quint64 m_inputVersion = ~quint64(0);
     quint64 m_builtVersion = ~quint64(0);
     bool m_builtSceneGcj = false;
     RadarPointMode m_builtRadarMode = RadarPointMode::Smooth;
@@ -222,7 +234,7 @@ private:
     QHash<QString, QColor> m_fileColor;  // 导入时框选的颜色 + 右键「设置颜色」覆盖，优先于文件默认色
 
     void ensureRanges() const;
-    void rebuildPointDots();
+    void syncPointDots();
 
     // 时间筛选
     bool m_filterOn = false;
@@ -239,13 +251,13 @@ private:
         QVector<qint64> t;
         QVector<QVector3D> pos;
     };
+    bool uploadPointDot(DotTrack &dot);
     int dotShownCount(const DotTrack &d) const;
     QVector<QString> m_ptDotKeys;
     QVector<DotTrack> m_ptDots;
     quint64 m_ptDotUploads = 0;
     bool m_ptDotsGcj = false;
     bool m_ptDotsDirty = true;
-    quint64 m_ptDotsBuiltVersion = ~quint64(0);
     float m_ptDotPx = 7.0f;
     int m_ptDotsDrawn = 0;
     QVector<EndPoint> m_endpoints;

@@ -734,7 +734,7 @@ void GlobeWidget::paintGL()
 
     trackFps();
     emitStatus();
-    if (m_surface.pendingCount() > 0)
+    if (m_surface.pendingCount() > 0 || m_trackLayer.needsUploadRetry())
         update();
 }
 
