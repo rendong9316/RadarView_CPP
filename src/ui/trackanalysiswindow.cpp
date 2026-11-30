@@ -9,6 +9,7 @@
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QMessageBox>
+#include <QMouseEvent>
 #include <QPushButton>
 #include <QScrollArea>
 #include <QSignalBlocker>
@@ -146,10 +147,7 @@ QWidget *TrackAnalysisWindow::buildSeriesTab()
         connect(c, &QCheckBox::toggled, this, &TrackAnalysisWindow::updateSeriesVisibility);
     }
     QPushButton *resetBtn = new QPushButton(QStringLiteral("重置缩放"), page);
-    connect(resetBtn, &QPushButton::clicked, this, [this]() {
-        for (TimeSeriesChart *ch : qAsConst(m_seriesCharts))
-            ch->resetZoom(false);
-    });
+    connect(resetBtn, &QPushButton::clicked, this, &TrackAnalysisWindow::resetSeriesZoom);
     bar->addWidget(resetBtn);
     lay->addLayout(bar);
 
@@ -416,9 +414,13 @@ void TrackAnalysisWindow::syncChartsHover(const QVector<TimeSeriesChart *> &grou
 TimeSeriesChart *TrackAnalysisWindow::createSeriesChart()
 {
     TimeSeriesChart *ch = new TimeSeriesChart;
+    ch->installEventFilter(this);
     m_chartsLay->insertWidget(m_chartsLay->count() - 1, ch);
     m_seriesCharts.append(ch);
     connect(ch, &TimeSeriesChart::xRangeChanged, this, [this, ch](double lo, double hi) {
+        m_seriesZoomed = true;
+        m_seriesZoomMin = lo;
+        m_seriesZoomMax = hi;
         syncChartsXRange(m_seriesCharts, ch, lo, hi);
     });
     connect(ch, &TimeSeriesChart::hoverTimeChanged, this, [this, ch](qint64 ms, bool valid) {
@@ -459,8 +461,30 @@ int TrackAnalysisWindow::seriesChartCount() const
                          [](TimeSeriesChart *chart) { return !chart->isHidden(); });
 }
 
+void TrackAnalysisWindow::resetSeriesZoom()
+{
+    m_seriesZoomed = false;
+    for (TimeSeriesChart *chart : qAsConst(m_seriesCharts))
+        chart->resetZoom(false);
+}
+
+bool TrackAnalysisWindow::eventFilter(QObject *watched, QEvent *event)
+{
+    if (event->type() == QEvent::MouseButtonDblClick &&
+        static_cast<QMouseEvent *>(event)->button() == Qt::LeftButton &&
+        m_seriesCharts.contains(qobject_cast<TimeSeriesChart *>(watched))) {
+        resetSeriesZoom();
+        return true;
+    }
+    return QWidget::eventFilter(watched, event);
+}
+
 void TrackAnalysisWindow::updateSeriesVisibility()
 {
+    if (m_residualsPending && m_chkResiduals->isChecked()) {
+        m_residualsPending = false;
+        appendResidualCharts();
+    }
     for (int i = 0; i < m_seriesCharts.size(); ++i) {
         TimeSeriesChart *chart = m_seriesCharts.at(i);
         if (i >= m_chartData.size()) {
@@ -472,27 +496,67 @@ void TrackAnalysisWindow::updateSeriesVisibility()
         QVector<TimeSeriesChart::Series> visible;
         int mask = 0;
         for (int j = 0; j < data.series.size(); ++j) {
-            QCheckBox *control = data.controls.value(j);
-            if ((!control || control->isChecked()) && !data.series.at(j).pts.isEmpty()) {
-                visible.append(data.series.at(j));
+            PlotSeries &series = data.series[j];
+            if (series.control && !series.control->isChecked())
+                continue;
+            if (series.loadPoints) {
+                series.data.pts = series.loadPoints();
+                series.loadPoints = nullptr;
+            }
+            if (!series.data.pts.isEmpty()) {
+                visible.append(series.data);
                 mask |= 1 << j;
             }
         }
         if (mask != data.visibleMask) {
-            const double lo = chart->viewMinX(), hi = chart->viewMaxX();
             chart->setSeries(visible);
-            if (mask && data.visibleMask > 0)
-                chart->setXRange(lo, hi);
+            if (m_seriesZoomed)
+                chart->setXRange(m_seriesZoomMin, m_seriesZoomMax);
             chart->setVisible(mask != 0);
             data.visibleMask = mask;
         }
     }
 }
 
+void TrackAnalysisWindow::addSeriesChart(const QString &title, const QString &unit, const QVector<PlotSeries> &series)
+{
+    const int i = m_chartData.size();
+    TimeSeriesChart *chart = i < m_seriesCharts.size() ? m_seriesCharts.at(i) : createSeriesChart();
+    chart->setTitle(title, unit);
+    chart->setCursorTime(m_replayMs, m_replayActive);
+    chart->setLinkedHoverTime(0, false);
+    m_chartData.append(ChartData{series, -1});
+}
+
+void TrackAnalysisWindow::appendResidualCharts()
+{
+    ++m_residualBuildCount;
+    const auto residuals = trackanalysis::computeFilterResiduals(m_seriesTrack);
+    if (residuals.isEmpty())
+        return;
+    QVector<QPointF> predicted, smooth, range;
+    for (const auto &r : residuals) {
+        if (std::isfinite(r.predGeoErrKm))
+            predicted.append(QPointF(double(r.timeMs), r.predGeoErrKm));
+        if (std::isfinite(r.smoothGeoErrKm))
+            smooth.append(QPointF(double(r.timeMs), r.smoothGeoErrKm));
+        if (std::isfinite(r.dRange))
+            range.append(QPointF(double(r.timeMs), r.dRange));
+    }
+    using Style = TimeSeriesChart::SeriesStyle;
+    addSeriesChart(QStringLiteral("滤波水平残差 (相对关联点)"), QStringLiteral("km"),
+                   {{{QStringLiteral("预测新息"), kColRes, Style::SolidLine, predicted}, m_chkResiduals, {}},
+                    {{QStringLiteral("平滑残差"), kColSmooth, Style::DashLine, smooth}, m_chkResiduals, {}}});
+    addSeriesChart(QStringLiteral("距离新息 Δprange (关联 - 预测)"), QStringLiteral("km/m"),
+                   {{{QStringLiteral("Δprange"), kColPred, Style::SolidLine, range}, m_chkResiduals, {}}});
+}
+
 void TrackAnalysisWindow::rebuildSeriesCharts()
 {
     const int ti = m_store ? m_store->indexOf(m_trackCombo->currentData().toString()) : -1;
     if (ti < 0) {
+        m_seriesZoomed = false;
+        m_residualsPending = false;
         m_seriesTrack = Track();
         m_chartData.clear();
         updateSeriesVisibility();
@@ -505,103 +569,74 @@ void TrackAnalysisWindow::rebuildSeriesCharts()
         t.points.isSharedWith(m_seriesTrack.points) && t.rawPoints.isSharedWith(m_seriesTrack.rawPoints) &&
         t.predPoints.isSharedWith(m_seriesTrack.predPoints))
         return;
+    if (t.key() != m_seriesTrack.key())
+        m_seriesZoomed = false;
     m_seriesTrack = t;
     m_chartData.clear();
     const bool isRadar = (t.source == TrackSource::Radar || t.source == TrackSource::RadarRaw);
+    m_residualsPending = isRadar && t.hasRawPoints();
     m_chkSmooth->setEnabled(isRadar);
     m_chkAssc->setEnabled(isRadar && t.hasRawPoints());
     m_chkPred->setEnabled(isRadar && t.hasPredPoints());
     m_chkResiduals->setEnabled(isRadar && t.hasRawPoints() && (t.hasPredPoints() || !t.points.isEmpty()));
 
-    auto addChart = [&](const QString &title, const QString &unit, const QVector<TimeSeriesChart::Series> &list,
-                        const QVector<QCheckBox *> &controls) {
-        const int i = m_chartData.size();
-        TimeSeriesChart *chart = i < m_seriesCharts.size() ? m_seriesCharts.at(i) : createSeriesChart();
-        chart->setTitle(title, unit);
-        chart->setCursorTime(m_replayMs, m_replayActive);
-        chart->setLinkedHoverTime(0, false);
-        m_chartData.append(ChartData{list, controls, -1});
+    using Style = TimeSeriesChart::SeriesStyle;
+    using Extractor = std::function<double(const TrackPoint &, int)>;
+    auto column = [](const QString &name, const QColor &color, Style style, QCheckBox *control,
+                     const QVector<TrackPoint> &points, Extractor extract) {
+        return PlotSeries{{name, color, style}, control, [points, extract]() {
+            return buildSeriesPts(points, extract);
+        }};
     };
 
     if (isRadar) {
-        const QVector<QCheckBox *> pointSources{m_chkSmooth, m_chkPred, m_chkAssc};
-
-        auto makeTri = [&](std::function<double(const TrackPoint &, int)> ex) {
-            QVector<TimeSeriesChart::Series> list;
-            list.append({ QStringLiteral("平滑"), kColSmooth, TimeSeriesChart::SeriesStyle::SolidLine, buildSeriesPts(t.points, ex) });
-            list.append({ QStringLiteral("预测"), kColPred, TimeSeriesChart::SeriesStyle::DashLine, buildSeriesPts(t.predPoints, ex) });
-            list.append({ QStringLiteral("关联"), kColAssc, TimeSeriesChart::SeriesStyle::Dots, buildSeriesPts(t.rawPoints, ex) });
-            return list;
+        auto makeTri = [&](Extractor extract) {
+            return QVector<PlotSeries>{
+                column(QStringLiteral("平滑"), kColSmooth, Style::SolidLine, m_chkSmooth, t.points, extract),
+                column(QStringLiteral("预测"), kColPred, Style::DashLine, m_chkPred, t.predPoints, extract),
+                column(QStringLiteral("关联"), kColAssc, Style::Dots, m_chkAssc, t.rawPoints, extract)
+            };
         };
+        addSeriesChart(QStringLiteral("斜距 prange"), QStringLiteral("km/m"),
+                       makeTri([](const TrackPoint &p, int) { return double(p.prange); }));
+        addSeriesChart(QStringLiteral("方位 paz"), QStringLiteral("°"),
+                       makeTri([](const TrackPoint &p, int) { return double(p.paz); }));
+        addSeriesChart(QStringLiteral("径向速度 pvr"), QStringLiteral("m/s"),
+                       makeTri([](const TrackPoint &p, int) { return double(p.pvr); }));
+        addSeriesChart(QStringLiteral("信噪比 SNR"), QStringLiteral("dB"),
+                       {column(QStringLiteral("关联 SNR"), kColAssc, Style::SolidLine, nullptr,
+                               t.hasRawPoints() ? t.rawPoints : t.points,
+                               [](const TrackPoint &p, int) { return double(p.snr); })});
 
-        addChart(QStringLiteral("斜距 prange"), QStringLiteral("km/m"),
-                 makeTri([](const TrackPoint &p, int) { return double(p.prange); }), pointSources);
-        addChart(QStringLiteral("方位 paz"), QStringLiteral("°"),
-                 makeTri([](const TrackPoint &p, int) { return double(p.paz); }), pointSources);
-        addChart(QStringLiteral("径向速度 pvr"), QStringLiteral("m/s"),
-                 makeTri([](const TrackPoint &p, int) { return double(p.pvr); }), pointSources);
-        addChart(QStringLiteral("信噪比 SNR"), QStringLiteral("dB"),
-                 QVector<TimeSeriesChart::Series>{
-                     { QStringLiteral("关联 SNR"), kColAssc, TimeSeriesChart::SeriesStyle::SolidLine,
-                       buildSeriesPts(t.hasRawPoints() ? t.rawPoints : t.points,
-                                      [](const TrackPoint &p, int) { return double(p.snr); }) }
-                 }, {});
-
-        // 帧间隔 Δt（检查丢帧/断航）
-        auto dtSeries = [&](const QVector<TrackPoint> &pts, const QString &name, const QColor &col,
-                            TimeSeriesChart::SeriesStyle style) {
-            QVector<QPointF> v;
-            for (int i = 1; i < pts.size(); ++i)
-                v.append(QPointF(double(pts[i].t), double(pts[i].t - pts[i - 1].t) / 1000.0));
-            return TimeSeriesChart::Series{ name, col, style, v };
+        auto interval = [](const QString &name, const QColor &color, Style style, QCheckBox *control,
+                           const QVector<TrackPoint> &points) {
+            return PlotSeries{{name, color, style}, control, [points]() {
+                QVector<QPointF> result;
+                result.reserve(points.size());
+                for (int i = 1; i < points.size(); ++i)
+                    result.append(QPointF(double(points[i].t), double(points[i].t - points[i - 1].t) / 1000.0));
+                return result;
+            }};
         };
-        QVector<TimeSeriesChart::Series> dtList;
-        dtList.append(dtSeries(t.points, QStringLiteral("平滑 Δt"), kColSmooth, TimeSeriesChart::SeriesStyle::SolidLine));
-        dtList.append(dtSeries(t.rawPoints, QStringLiteral("关联 Δt"), kColAssc, TimeSeriesChart::SeriesStyle::Dots));
-        addChart(QStringLiteral("采样间隔 Δt"), QStringLiteral("s"), dtList, {m_chkSmooth, m_chkAssc});
-
-        // 预测新息残差
-        if (t.hasRawPoints()) {
-            const QVector<trackanalysis::FilterResidualPoint> res = trackanalysis::computeFilterResiduals(t);
-            if (!res.isEmpty()) {
-                QVector<QPointF> gPred, gSmooth, drPts;
-                for (const auto &r : res) {
-                    if (std::isfinite(r.predGeoErrKm))
-                        gPred.append(QPointF(double(r.timeMs), r.predGeoErrKm));
-                    if (std::isfinite(r.smoothGeoErrKm))
-                        gSmooth.append(QPointF(double(r.timeMs), r.smoothGeoErrKm));
-                    if (std::isfinite(r.dRange))
-                        drPts.append(QPointF(double(r.timeMs), r.dRange));
-                }
-                addChart(QStringLiteral("滤波水平残差 (相对关联点)"), QStringLiteral("km"),
-                         QVector<TimeSeriesChart::Series>{
-                             { QStringLiteral("预测新息"), kColRes, TimeSeriesChart::SeriesStyle::SolidLine, gPred },
-                             { QStringLiteral("平滑残差"), kColSmooth, TimeSeriesChart::SeriesStyle::DashLine, gSmooth }
-                         }, {m_chkResiduals, m_chkResiduals});
-                addChart(QStringLiteral("距离新息 Δprange (关联 - 预测)"), QStringLiteral("km/m"),
-                         QVector<TimeSeriesChart::Series>{
-                             { QStringLiteral("Δprange"), kColPred, TimeSeriesChart::SeriesStyle::SolidLine, drPts }
-                         }, {m_chkResiduals});
-            }
-        }
+        addSeriesChart(QStringLiteral("采样间隔 Δt"), QStringLiteral("s"),
+                       {interval(QStringLiteral("平滑 Δt"), kColSmooth, Style::SolidLine, m_chkSmooth, t.points),
+                        interval(QStringLiteral("关联 Δt"), kColAssc, Style::Dots, m_chkAssc, t.rawPoints)});
         m_seriesSummary->setText(
             QStringLiteral("航迹 %1 | 平滑 %2 点 · 关联 %3 点 · 预测 %4 点 | 时间 %5 ~ %6（左键拖选缩放，双击还原，点击联动地图与回放）")
                 .arg(t.id).arg(t.points.size()).arg(t.rawPoints.size()).arg(t.predPoints.size())
                 .arg(formatBeijingTime(t.minTime()), formatBeijingTime(t.maxTime())));
     } else {
-        auto mk = [&](const QString &name, const QColor &col, std::function<double(const TrackPoint &, int)> ex) {
-            return QVector<TimeSeriesChart::Series>{
-                { name, col, TimeSeriesChart::SeriesStyle::SolidLine, buildSeriesPts(t.points, ex) }
-            };
+        auto mk = [&](const QString &name, const QColor &color, Extractor extract) {
+            return QVector<PlotSeries>{column(name, color, Style::SolidLine, nullptr, t.points, extract)};
         };
-        addChart(QStringLiteral("气压高度"), QStringLiteral("ft"),
-                 mk(QStringLiteral("Alt"), kColSmooth, [](const TrackPoint &p, int) { return double(p.alt) / 0.3048; }), {});
-        addChart(QStringLiteral("地速"), QStringLiteral("kt"),
-                 mk(QStringLiteral("Speed"), kColAssc, [](const TrackPoint &p, int) { return double(p.speed); }), {});
-        addChart(QStringLiteral("航向"), QStringLiteral("°"),
-                 mk(QStringLiteral("Heading"), kColPred, [](const TrackPoint &p, int) { return double(p.heading); }), {});
-        addChart(QStringLiteral("垂直率"), QStringLiteral("ft/min"),
-                 mk(QStringLiteral("VRate"), kColRes, [](const TrackPoint &p, int) { return double(p.vrate); }), {});
+        addSeriesChart(QStringLiteral("气压高度"), QStringLiteral("ft"),
+                 mk(QStringLiteral("Alt"), kColSmooth, [](const TrackPoint &p, int) { return double(p.alt) / 0.3048; }));
+        addSeriesChart(QStringLiteral("地速"), QStringLiteral("kt"),
+                 mk(QStringLiteral("Speed"), kColAssc, [](const TrackPoint &p, int) { return double(p.speed); }));
+        addSeriesChart(QStringLiteral("航向"), QStringLiteral("°"),
+                 mk(QStringLiteral("Heading"), kColPred, [](const TrackPoint &p, int) { return double(p.heading); }));
+        addSeriesChart(QStringLiteral("垂直率"), QStringLiteral("ft/min"),
+                 mk(QStringLiteral("VRate"), kColRes, [](const TrackPoint &p, int) { return double(p.vrate); }));
         m_seriesSummary->setText(
             QStringLiteral("ADS-B %1 (%2) | %3 点 | 时间 %4 ~ %5（左键拖选缩放，双击还原，点击联动地图与回放）")
                 .arg(t.flightNo.isEmpty() ? t.id : t.flightNo, t.id).arg(t.points.size())

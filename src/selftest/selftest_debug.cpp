@@ -23,6 +23,7 @@
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
+#include <QMouseEvent>
 #include <QTemporaryFile>
 #include <QTextStream>
 #include <QTimer>
@@ -259,10 +260,31 @@ void runDebugTest(MainWindow *w, const QString &mat, const QString &detDir, cons
                         const auto charts = awin->findChildren<TimeSeriesChart *>();
                         const int visibleCharts = awin->seriesChartCount();
                         QCheckBox *residuals = awin->findChild<QCheckBox *>(QStringLiteral("analysisResiduals"));
-                        if (residuals) {
+                        const auto seriesCharts = residuals ? residuals->parentWidget()->findChildren<TimeSeriesChart *>()
+                                                            : QList<TimeSeriesChart *>();
+                        if (!seriesCharts.isEmpty()) {
+                            QVector<QPair<double, double>> fullRanges;
+                            for (TimeSeriesChart *chart : seriesCharts)
+                                fullRanges.append(qMakePair(chart->viewMinX(), chart->viewMaxX()));
+                            const double lo = tr0.minTime() + 1000, hi = lo + 2000;
+                            seriesCharts.first()->setXRange(lo, hi, true);
                             residuals->setChecked(false);
                             check(awin->seriesChartCount() < visibleCharts, QStringLiteral("Phase 2 取消显示新息隐藏残差图"));
                             residuals->setChecked(true);
+                            bool linked = true;
+                            for (TimeSeriesChart *chart : seriesCharts)
+                                linked = linked && (chart->isHidden() || (chart->viewMinX() == lo && chart->viewMaxX() == hi));
+                            check(linked, QStringLiteral("Phase 2 显式缩放后隐藏再显示残差，组内各图保持相同时间范围"));
+                            residuals->setChecked(false);
+                            QMouseEvent reset(QEvent::MouseButtonDblClick, QPointF(50, 50), Qt::LeftButton,
+                                              Qt::LeftButton, Qt::NoModifier);
+                            QCoreApplication::sendEvent(seriesCharts.first(), &reset);
+                            residuals->setChecked(true);
+                            bool autoRange = true;
+                            for (int i = 0; i < seriesCharts.size(); ++i)
+                                autoRange = autoRange && fullRanges[i] == qMakePair(seriesCharts[i]->viewMinX(),
+                                                                                   seriesCharts[i]->viewMaxX());
+                            check(autoRange, QStringLiteral("Phase 2 双击复位后各图按可见序列恢复完整范围"));
                         }
                         check(residuals && awin->seriesChartCount() == visibleCharts &&
                                   awin->findChildren<TimeSeriesChart *>() == charts,
@@ -271,10 +293,24 @@ void runDebugTest(MainWindow *w, const QString &mat, const QString &detDir, cons
                         w->showTrackAnalysis(0, 1);
                         check(!samples.isEmpty() && samples.isSharedWith(awin->lastCompareResult().samples),
                               QStringLiteral("Phase 2 同航迹切页复用误差对比结果"));
+                        const int residualBuilds = awin->residualBuildCount();
+                        if (residuals)
+                            residuals->setChecked(false);
                         w->showTrackAnalysis(1, 0);
+                        check(residualBuilds > 0 && awin->residualBuildCount() == residualBuilds,
+                              QStringLiteral("Phase 2 关闭残差时切换航迹跳过残差计算"));
                         check(awin->trackComboRefreshCount() == 1, QStringLiteral("Phase 2 切换航迹复用列表"));
                         checkTrackCombos(1);
                         awin->openForTrack(0, 1);
+                        if (residuals) {
+                            residuals->setChecked(true);
+                            check(awin->residualBuildCount() == residualBuilds + 1,
+                                  QStringLiteral("Phase 2 首次打开残差时只补算一次"));
+                            residuals->setChecked(false);
+                            residuals->setChecked(true);
+                            check(awin->residualBuildCount() == residualBuilds + 1,
+                                  QStringLiteral("Phase 2 再次打开残差复用缓存"));
+                        }
                         check(awin->lastCompareResult().samples.size() > 0,
                               QStringLiteral("Phase 2 误差对比页生成配对样本 %1 条")
                                   .arg(awin->lastCompareResult().samples.size()));
