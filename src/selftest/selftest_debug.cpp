@@ -597,6 +597,11 @@ void runDebugTest(MainWindow *w, const QString &mat, const QString &detDir, cons
                                         cfg.dopplerScale = 3.0;
                                         cfg.azimuthScale = 2.0;
                                         emit advanced->continuityConfigChanged(cfg);
+                                        QElapsedTimer scoringTime;
+                                        scoringTime.start();
+                                        while (pwin->isRecomputingContinuity() && scoringTime.elapsed() < 60000)
+                                            QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+                                        check(!pwin->isRecomputingContinuity(), QStringLiteral("连续性后台重算完成"));
                                         QCoreApplication::processEvents();
                                         const auto expected = trackdiag::findOrphanDetClusters(*pwin->dataset(), *store, w->diagBundle());
                                         bool same = dp->orphanClusterCount() == expected.size();

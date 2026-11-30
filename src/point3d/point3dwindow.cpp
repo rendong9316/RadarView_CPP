@@ -11,6 +11,7 @@
 #include "trackpicker.h"
 
 #include <QAction>
+#include <QAtomicInt>
 #include <QActionGroup>
 #include <QApplication>
 #include <QCloseEvent>
@@ -126,10 +127,12 @@ public:
         : QThread(parent), frames(input), config(cfg) {}
 
     QVector<DetPointFrame> frames;   // Qt 写时复制：只分离帧表和评分，检测点列保持共享
+    QAtomicInt enteredRun{0};
 
 protected:
     void run() override
     {
+        enteredRun.storeRelease(1);
         computeContinuity(frames, config, {}, [this]() { return isInterruptionRequested(); });
     }
 
@@ -341,16 +344,18 @@ void Point3dWindow::setTrackColorProvider(
 
 void Point3dWindow::refreshOverlayColors()
 {
-    bool changed = false;
+    QHash<QString, QColor> changed;
     for (TrackOverlay &track : m_data.tracks) {
         const QColor color = m_colorProvider ? m_colorProvider(track.source, track.fileName) : QColor();
         if (color != track.color) {
             track.color = color;
-            changed = true;
+            changed.insert(point3dOverlayKey(track), color);
         }
     }
-    if (changed)
+    if (!changed.isEmpty()) {
+        m_sideSettings->updateTrackColors(changed);
         m_canvas->update();
+    }
 }
 
 void Point3dWindow::reloadOverlaysFromKeys()
@@ -1135,7 +1140,10 @@ void Point3dWindow::loadDetectionFiles(const QStringList &paths)
 {
     if (paths.isEmpty())
         return;
-    cancelContinuity();
+    // 导入成功才替换当前帧。先中断计算，保留原数据的最新请求供失败/取消后恢复。
+    ++m_continuityVersion;
+    if (m_continuityJob)
+        m_continuityJob->requestInterruption();
     if (m_job) {
         m_job->requestCancel();
         m_job->wait();
@@ -1207,6 +1215,7 @@ void Point3dWindow::onImportDone()
 
     m_data = job->dataset();
     ++m_datasetRevision;
+    cancelContinuity();
     setPlaying(false);
     m_canvas->setDataset(&m_data);
     m_pinnedBatch = -1;
@@ -1264,6 +1273,10 @@ void Point3dWindow::updateStatus()
         m_status->setText(QStringLiteral("连续性重算中…"));
         return;
     }
+    if (m_continuityStartFailed) {
+        m_status->setText(QStringLiteral("连续性重算线程启动失败，请重新调整参数重试"));
+        return;
+    }
     if (m_data.frames.isEmpty())
         return;                       // 保留导入完成/失败时的提示文字
     QString text = m_canvas->statusText();
@@ -1308,6 +1321,7 @@ void Point3dWindow::recomputeContinuityNow(const ContinuityConfig &cfg)
         return;
     cancelContinuity();
     m_continuityConfig = cfg;
+    m_continuityDataRevision = m_datasetRevision;
     m_continuityPending = true;
     startPendingContinuity();
 }
@@ -1316,6 +1330,7 @@ void Point3dWindow::cancelContinuity()
 {
     ++m_continuityVersion;
     m_continuityPending = false;
+    m_continuityStartFailed = false;
     if (m_continuityJob)
         m_continuityJob->requestInterruption();
 }
@@ -1324,20 +1339,23 @@ void Point3dWindow::startPendingContinuity()
 {
     if (!m_continuityPending || m_job || m_continuityJob)
         return;
-    m_continuityPending = false;
-    if (m_data.frames.isEmpty())
+    if (m_data.frames.isEmpty() || m_continuityDataRevision != m_datasetRevision) {
+        m_continuityPending = false;
         return;
+    }
     auto *job = new Point3dContinuityJob(m_data.frames, m_continuityConfig, this);
     m_continuityJob = job;
     const quint64 version = m_continuityVersion;
     QPointer<Point3dWindow> window(this);
     connect(job, &QThread::finished, this, [window, job, version]() {
-        if (!window)
+        if (!window || window->m_continuityJob != job)
             return;
         job->wait();
         window->m_continuityJob = nullptr;
-        const bool applied = version == window->m_continuityVersion;
+        const bool applied = version == window->m_continuityVersion
+                          && window->m_continuityDataRevision == window->m_datasetRevision;
         if (applied) {
+            window->m_continuityPending = false;
             window->m_data.frames.swap(job->frames);
             ++window->m_datasetRevision;
             window->m_canvas->update();
@@ -1351,7 +1369,19 @@ void Point3dWindow::startPendingContinuity()
                 emit window->dataChanged();
         }
     }, Qt::QueuedConnection);
-    job->start();
+#ifdef RADARVIEW_WITH_SELFTEST
+    if (m_failNextContinuityStart)
+        m_failNextContinuityStart = false;
+    else
+#endif
+        job->start();
+    // Qt 5 的 start() 无返回值，创建失败也不发 finished。极小数据可能已正常算完。
+    if (!job->isRunning() && !job->enteredRun.loadAcquire()) {
+        m_continuityJob = nullptr;
+        m_continuityPending = false;
+        m_continuityStartFailed = true;
+        delete job;
+    }
     updateStatus();
 }
 
@@ -1413,6 +1443,11 @@ void Point3dWindow::saveSettings()
 void Point3dWindow::closeEvent(QCloseEvent *e)
 {
     cancelContinuity();
+    if (m_continuityJob) {
+        m_continuityJob->wait();
+        m_continuityJob->deleteLater();
+        m_continuityJob = nullptr;
+    }
     disconnect(m_sideAdvanced, &Point3dAdvancedPanel::continuityConfigChanged,
                this, &Point3dWindow::recomputeContinuityNow);
     if (m_job) {

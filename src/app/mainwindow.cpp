@@ -517,6 +517,7 @@ MainWindow::MainWindow(QWidget *parent)
 
 MainWindow::~MainWindow()
 {
+    m_point3d->closeAllAndSave();
     m_importCtrl->waitAndShutdown();
     trackdb::close();
 }

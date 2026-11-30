@@ -101,6 +101,8 @@ void Point3dCoordinator::restoreSessions()
 
 void Point3dCoordinator::closeAllAndSave()
 {
+    if (m_closingAll && m_windows.isEmpty())
+        return;
     m_closingAll = true;
     saveSessions();               // 先存现场，再关窗口
     const QList<QPointer<Point3dWindow>> wins = m_windows;

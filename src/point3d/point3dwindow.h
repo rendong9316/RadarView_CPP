@@ -58,6 +58,7 @@ public:
 #ifdef RADARVIEW_WITH_SELFTEST
     int overlayDbLoads() const { return m_overlayDbLoads; }
     int overlayGeometryBuilds() const { return m_overlayGeometryBuilds; }
+    void failNextContinuityStartForTest() { m_failNextContinuityStart = true; }
 #endif
     // 从数据库选择航迹（按 BatchNo 与主窗口联动）
     void chooseTracksFromDb();
@@ -170,10 +171,13 @@ private:
     Point3dContinuityJob *m_continuityJob = nullptr;
     ContinuityConfig m_continuityConfig;
     quint64 m_continuityVersion = 0;
-    bool m_continuityPending = false;
+    quint64 m_continuityDataRevision = 0;
+    bool m_continuityPending = false;    // 最新请求尚未成功回填，导入中断重算时保留
+    bool m_continuityStartFailed = false;
 #ifdef RADARVIEW_WITH_SELFTEST
     int m_overlayDbLoads = 0;
     int m_overlayGeometryBuilds = 0;
+    bool m_failNextContinuityStart = false;
 #endif
     quint64 m_datasetRevision = 0;
     Point3dImportJob *m_job = nullptr;

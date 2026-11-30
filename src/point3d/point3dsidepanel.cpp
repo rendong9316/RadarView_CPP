@@ -20,6 +20,7 @@
 #include <QPainter>
 #include <QPixmap>
 #include <QPushButton>
+#include <QSignalBlocker>
 #include <QSpinBox>
 #include <QVBoxLayout>
 
@@ -27,6 +28,20 @@
 #include <limits>
 
 namespace {
+
+QIcon trackDotIcon(const QColor &color, int index)
+{
+    QPixmap dot(10, 10);
+    dot.fill(Qt::transparent);
+    QPainter painter(&dot);
+    painter.setRenderHint(QPainter::Antialiasing);
+    painter.setPen(Qt::NoPen);
+    painter.setBrush(color.isValid() ? color
+        : QColor::fromHslF(std::fmod(index * 137.508, 360.0) / 360.0, 0.78, 0.62));
+    painter.drawEllipse(1, 1, 8, 8);
+    painter.end();
+    return QIcon(dot);
+}
 
 QVariant setting(const char *key, const QVariant &def)
 {
@@ -658,21 +673,8 @@ void Point3dSidePanel::refreshTrackList(const QSet<QString> &hiddenKeys, int hig
             const QVector<TrackOverlayPoint> *pts = point3dOverlayPointsFor(ov, src);
             const int curCount = pts ? pts->size() : 0;
 
-            QColor dotCol = ov.color.isValid()
-                ? ov.color
-                : QColor::fromHslF(std::fmod(i * 137.508, 360.0) / 360.0, 0.78, 0.62);
-            QPixmap pm(10, 10);
-            pm.fill(Qt::transparent);
-            {
-                QPainter p(&pm);
-                p.setRenderHint(QPainter::Antialiasing, true);
-                p.setPen(Qt::NoPen);
-                p.setBrush(dotCol);
-                p.drawEllipse(1, 1, 8, 8);
-            }
-
             QListWidgetItem *item = new QListWidgetItem(
-                QIcon(pm),
+                trackDotIcon(ov.color, i),
                 QStringLiteral("T%1 · %2点 (%3)").arg(ov.batchNo).arg(curCount).arg(ov.fileName),
                 m_trackList);
             item->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable | Qt::ItemIsUserCheckable);
@@ -693,6 +695,17 @@ void Point3dSidePanel::refreshTrackList(const QSet<QString> &hiddenKeys, int hig
     m_trackListSyncing = false;
     onTrackFilterChanged(m_trackFilter ? m_trackFilter->text() : QString());
     updateTrackSummary();
+}
+
+void Point3dSidePanel::updateTrackColors(const QHash<QString, QColor> &colors)
+{
+    const QSignalBlocker blocker(m_trackList); // 图标变化不触发勾选/显隐联动
+    for (int i = 0; i < m_trackList->count(); ++i) {
+        auto *item = m_trackList->item(i);
+        const auto it = colors.constFind(item->data(Qt::UserRole).toString());
+        if (it != colors.constEnd())
+            item->setIcon(trackDotIcon(it.value(), i));
+    }
 }
 
 void Point3dSidePanel::setHighlightedTrackBatch(int batchNo)
