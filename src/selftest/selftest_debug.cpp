@@ -3,6 +3,7 @@
 #include "apppaths.h"
 #include "appstatusbar.h"
 #include "diagnosticspanel.h"
+#include "drawingcontroller.h"
 #include "globewidget.h"
 #include "mainwindow.h"
 #include "point3dwindow.h"
@@ -16,7 +17,12 @@
 #include "trackparsers.h"
 #include "trackpointdialog.h"
 
-#include <QCoreApplication>
+#include <QApplication>
+#include <QFileDialog>
+#include <QKeyEvent>
+#include <QLineEdit>
+#include <QMessageBox>
+#include <QTemporaryDir>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
@@ -185,6 +191,7 @@ static void testTrackCacheLifetime(GlobeWidget *g, const std::function<void(bool
     check(!layer.needsUploadRetry() && layer.liveGeometryBuffers() == 0 && layer.builtVersion() == published,
           QStringLiteral("连续两次失败后停止申请重绘"));
     layer.setForceUploadFailureForTest(false);
+    layer.retryFailedUploads();
     draw();
     check(centerLit() && layer.segmentCount() > 0 && layer.pointDotCount() == 2 && pick() == 0
               && layer.builtVersion() == store.version() && layer.staticRebuildCount() == builds + 1
@@ -263,6 +270,50 @@ static void testTrackCacheLifetime(GlobeWidget *g, const std::function<void(bool
     layer.setForceUploadFailureForTest(false, 0, Upload::Dynamic);
     check(gl->glGetError() == GL_NO_ERROR, QStringLiteral("跨年回放专项 GL 错误数 0"));
     layer.cleanup();
+}
+
+// 走正式的绘图导入路径：接受文件选择并关闭成功提示，触发 errorMessage(QString())。
+static bool importTestDrawing(MainWindow *w)
+{
+    DrawingController *controller = w->findChild<DrawingController *>();
+    QTemporaryDir dir;
+    DrawingManager drawing;
+    drawing.addText(32, 119, QStringLiteral("暂停提示测试"), Qt::white, 14);
+    const QString path = dir.filePath(QStringLiteral("drawing.json"));
+    QString error;
+    if (!controller || !dir.isValid() || !drawing.saveToFile(path, &error))
+        return false;
+
+    const bool previous = QApplication::testAttribute(Qt::AA_DontUseNativeDialogs);
+    QApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
+    bool selected = false;
+    bool cleared = false;
+    const auto conn = QObject::connect(controller, &DrawingController::errorMessage, w,
+                                       [&](const QString &msg) { cleared = msg.isEmpty(); });
+    QElapsedTimer elapsed;
+    elapsed.start();
+    QTimer dialogs;
+    QObject::connect(&dialogs, &QTimer::timeout, w, [&]() {
+        QWidget *modal = QApplication::activeModalWidget();
+        if (elapsed.elapsed() > 10000) {
+            if (QDialog *dialog = qobject_cast<QDialog *>(modal))
+                dialog->reject();
+        } else if (QFileDialog *file = qobject_cast<QFileDialog *>(modal)) {
+            QLineEdit *name = file->findChild<QLineEdit *>(QStringLiteral("fileNameEdit"));
+            if (!name)
+                return;
+            name->setText(path);
+            QMetaObject::invokeMethod(file, "accept");
+            selected = true;
+        } else if (QMessageBox *message = qobject_cast<QMessageBox *>(modal)) {
+            message->accept();
+        }
+    });
+    dialogs.start(30);
+    controller->importDrawings();
+    QObject::disconnect(conn);
+    QApplication::setAttribute(Qt::AA_DontUseNativeDialogs, previous);
+    return selected && cleared && w->drawing()->count() == 1;
 }
 
 // 调试态势专项自检：RadarView.exe --debugtest <track.mat> <detPointDir> [adsb.csv]
@@ -394,7 +445,38 @@ void runDebugTest(MainWindow *w, const QString &mat, const QString &detDir, cons
                               .arg(layer->groupRebuildCount(adsb)).arg(layer->staticRebuildCount()));
                 }
                 check(g->glErrorCount() == 0, QStringLiteral("分组重绘 OpenGL 错误数=%1").arg(g->glErrorCount()));
-                finish();
+                layer->setForceUploadFailureForTest(true);
+                w->setRadarPointMode(RadarPointMode::Associated);
+                afterFrames([=]() {
+                    const int healthyCount = store->size() - radarCount;
+                    const QString warning = sb->uploadWarningText();
+                    check(!warning.isEmpty() && warning == layer->uploadWarning() && warning.contains(radar)
+                              && !layer->needsUploadRetry() && layer->visibleTrackCount() == healthyCount,
+                          QStringLiteral("雷达文件组暂停提示可见，健康 ADS-B 仍绘出 %1 条").arg(layer->visibleTrackCount()));
+                    sb->setError(QStringLiteral("绘图操作前的临时错误"));
+                    const bool imported = importTestDrawing(w);
+                    check(imported && sb->errorText().isEmpty() && !warning.isEmpty() && sb->uploadWarningText() == warning,
+                          QStringLiteral("正常导入绘图=%1，临时错误=[%2]，文件组暂停提示=[%3]")
+                              .arg(imported).arg(sb->errorText(), sb->uploadWarningText()));
+                    layer->setForceUploadFailureForTest(false);
+                    afterFrames([=]() {
+                        check(!warning.isEmpty() && sb->uploadWarningText() == warning
+                                  && layer->visibleTrackCount() == healthyCount && layer->groupRebuildCount(adsb) == adsbBefore,
+                              QStringLiteral("持续重绘时暂停提示保留，健康组端点数和重建计数稳定"));
+                        QApplication::setActiveWindow(w);
+                        QKeyEvent press(QEvent::KeyPress, Qt::Key_F5, Qt::NoModifier);
+                        QApplication::sendEvent(w, &press);
+                        QKeyEvent release(QEvent::KeyRelease, Qt::Key_F5, Qt::NoModifier);
+                        QApplication::sendEvent(w, &release);
+                        afterFrames([=]() {
+                            check(sb->uploadWarningText().isEmpty() && layer->uploadWarning().isEmpty()
+                                      && layer->visibleTrackCount() == store->size() && layer->groupRebuildCount(adsb) == adsbBefore
+                                      && g->glErrorCount() == 0,
+                                  QStringLiteral("F5 恢复故障文件组并撤下常驻提示，健康组持续绘制，GL 错误数 %1").arg(g->glErrorCount()));
+                            finish();
+                        });
+                    });
+                });
             });
         });
         w->importFile(TrackSource::Adsb, adsbCsv);

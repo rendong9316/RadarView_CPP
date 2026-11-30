@@ -326,6 +326,7 @@ void TrackLayer::cleanup()
     for (Group &group : m_groups)
         releaseBatches(group);
     m_groups.clear();
+    m_pausedGroupWarning.clear();
     m_trackGroup.clear();
     m_trackKeys.clear();
     m_pick.clear();
@@ -401,10 +402,12 @@ GLuint TrackLayer::uploadGeometry(const void *data, qintptr bytes)
 QString TrackLayer::uploadWarning() const
 {
     if (m_indexFailures >= kMaxUploadAttempts)
-        return QStringLiteral("航迹索引上传失败，已暂停绘制航迹。按 F5 重试");
-    if (m_dynamicFailures >= kMaxUploadAttempts)
-        return QStringLiteral("航迹端点和回放头部上传失败，已暂停绘制这两项。按 F5 重试");
-    return QString();
+        return QStringLiteral("航迹暂停，按 F5 重试（索引上传失败）");
+    if (m_dynamicFailures >= kMaxUploadAttempts) {
+        const QString dynamic = QStringLiteral("端点和回放头部暂停，按 F5 重试");
+        return m_pausedGroupWarning.isEmpty() ? dynamic : dynamic + QStringLiteral("。") + m_pausedGroupWarning;
+    }
+    return m_pausedGroupWarning;
 }
 
 void TrackLayer::retryFailedUploads()
@@ -427,9 +430,6 @@ void TrackLayer::setForceUploadFailureForTest(bool on, int successfulUploads, Up
 {
     m_injectedUpload = kind;
     m_uploadsBeforeFailure = on ? qMax(0, successfulUploads) : -1;
-    // 索引测试在解除故障后仍须由实际输入变化重新启动。
-    if (!on && kind != UploadForTest::Index)
-        retryFailedUploads();
 }
 #endif
 
@@ -970,6 +970,7 @@ void TrackLayer::uploadPendingGroups()
 {
     m_groupsPending = false;
     m_segments = 0;
+    QStringList pausedGroups;
     bool allReady = true;
     for (Group &group : m_groups) {
         const bool wasReady = group.ready;
@@ -1018,9 +1019,13 @@ void TrackLayer::uploadPendingGroups()
             for (const Batch &batch : qAsConst(group.batches))
                 m_segments += batch.indexCount / 6;
         } else {
+            if (group.uploadFailures >= kMaxUploadAttempts)
+                pausedGroups.append(group.key);
             allReady = false;
         }
     }
+    m_pausedGroupWarning = pausedGroups.isEmpty() ? QString()
+        : QStringLiteral("%1 个文件组暂停，按 F5 重试（%2）").arg(pausedGroups.size()).arg(pausedGroups.join(QStringLiteral("、")));
     if (allReady)
         m_builtVersion = m_inputVersion;
 }

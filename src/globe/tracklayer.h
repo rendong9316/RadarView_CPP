@@ -214,6 +214,7 @@ private:
     int m_uploadsBeforeFailure = -1;
 #endif
     int m_indexFailures = 0, m_dynamicFailures = 0;
+    QString m_pausedGroupWarning;
     quint64 m_inputVersion = ~quint64(0);
     quint64 m_builtVersion = ~quint64(0);
     bool m_builtSceneGcj = false;

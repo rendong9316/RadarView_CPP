@@ -542,6 +542,10 @@ AppStatusBar::AppStatusBar(ReplayController *replay, QWidget *parent)
     QHBoxLayout *left = new QHBoxLayout(m_left);
     left->setContentsMargins(0, 0, 0, 0);
     ui::bindSpacing(left, kGap);
+    // 暂停提示放在左侧首位，窄窗口裁剪右侧信息时仍可看到重试入口。
+    m_uploadWarning = new ErrorTag(m_left);
+    m_uploadWarning->hide();
+    left->addWidget(m_uploadWarning);
     m_play = new IconButton(Icon::Play, kBarHeight, m_left);
     left->addWidget(m_play);
     m_stepPrev = new IconButton(Icon::StepPrev, 20, m_left);
@@ -686,6 +690,7 @@ AppStatusBar::AppStatusBar(ReplayController *replay, QWidget *parent)
         m_speed->setFont(monoFont(kSmallFontPx()));
         m_trail->setFont(monoFont(kSmallFontPx()));
         m_error->setFont(uiFont(kFontPx()));
+        m_uploadWarning->setFont(uiFont(kFontPx()));
         m_sourceBtn->setFont(uiFont(kFontPx()));
         m_sourceBtn->updateGeometry();
         m_speed->updateGeometry();
@@ -895,6 +900,14 @@ QString AppStatusBar::loadingText() const
     return m_loadingBox->isVisible() ? m_loading->text() : QString();
 }
 
+void AppStatusBar::setUploadWarning(const QString &message)
+{
+    if (m_uploadWarning->text() == message)
+        return;
+    m_uploadWarning->setText(message);
+    m_uploadWarning->setVisible(!message.isEmpty());
+}
+
 void AppStatusBar::setError(const QString &message)
 {
     m_error->setText(message);
@@ -958,6 +971,7 @@ void AppStatusBar::applyTheme()
     m_loading->setPalette(pal);
     m_spinner->setColor(m_theme.accent);
     m_error->setColor(m_theme.error);
+    m_uploadWarning->setColor(m_theme.error);
     updateSourceBtnStyle();
     update();
 }
@@ -1020,6 +1034,11 @@ QString AppStatusBar::fpsText() const { return m_fps->text(); }
 QString AppStatusBar::trackCountText() const { return m_count->text(); }
 QString AppStatusBar::errorText() const { return m_error->isVisible() ? m_error->text() : QString(); }
 
+QString AppStatusBar::uploadWarningText() const
+{
+    return m_uploadWarning->visibleRegion().isEmpty() ? QString() : m_uploadWarning->text();
+}
+
 QStringList AppStatusBar::sourceTexts() const
 {
     QStringList out;
@@ -1073,7 +1092,7 @@ bool AppStatusBar::checkLayout(QString *report) const
 {
     // 依次检查左、右两侧可见项：都在状态栏垂直范围内、从左到右排列、互不重叠
     QList<QWidget *> items;
-    items << m_play << m_stepPrev << m_stepNext << m_seek << m_time << m_speed << m_customSpeed << m_trail;
+    items << m_uploadWarning << m_play << m_stepPrev << m_stepNext << m_seek << m_time << m_speed << m_customSpeed << m_trail;
     items << m_loadingBox << m_error << m_height << m_lonLat << m_radarPolar << m_fps;
     items << m_sourceBtn << m_count << m_themeBtn;
 
