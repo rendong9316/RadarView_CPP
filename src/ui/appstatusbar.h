@@ -58,11 +58,14 @@ public:
     explicit AppStatusBar(ReplayController *replay, QWidget *parent = nullptr);
 
     void setViewStatus(double heightKm, double lonDeg, double latDeg, int fps, bool hasCoord = false);
+    void setRadarPolarText(const QString &text, const QString &tooltip, bool visible);
+    QString radarPolarText() const;
     void setSources(const QVector<SourceItem> &items);
     void setTrackCount(int count);
     void setLoading(bool loading, int percent);
     void setPersisting(bool persisting);        // 后台写数据库中：显示「保存中」
     QString loadingText() const;
+    void setUploadWarning(const QString &message);
     void setError(const QString &message);     // 空串表示清除
 
     void setTheme(const QString &id);           // 会写入设置 theme
@@ -81,6 +84,7 @@ public:
     QString fpsText() const;
     QString trackCountText() const;
     QString errorText() const;
+    QString uploadWarningText() const;
     QStringList sourceTexts() const;            // "ADS-B:2900"，隐藏的加前缀 "off "
     bool isLoadingShown() const;
     bool areReplayControlsShown() const;        // 播放按钮和进度条（任何时候都应显示）
@@ -97,6 +101,7 @@ signals:
     void sourceToggled(const QString &key);
     void themeChanged(const QString &id);
     void sourceStripToggleRequested();         // 点「数据源」：展开/收起上方数据源条
+    void stepRequested(int dir);               // 单步步进：-1 上一点 / +1 下一点
 
 protected:
     void paintEvent(QPaintEvent *e) override;
@@ -123,18 +128,23 @@ private:
     QWidget *m_speedBox = nullptr;
     QWidget *m_loadingBox = nullptr;
     statusbar_detail::IconButton *m_play = nullptr;
+    statusbar_detail::IconButton *m_stepPrev = nullptr;
+    statusbar_detail::IconButton *m_stepNext = nullptr;
     statusbar_detail::SeekBar *m_seek = nullptr;
     QLabel *m_time = nullptr;
     statusbar_detail::SpeedSelect *m_speed = nullptr;
     QLineEdit *m_customSpeed = nullptr;
+    statusbar_detail::SpeedSelect *m_trail = nullptr;
     bool m_showCustom = false;
     double m_lastSpeed = -1.0;                  // 上次同步时的倍速，用来判断倍速是否变化
 
     statusbar_detail::Spinner *m_spinner = nullptr;
     QLabel *m_loading = nullptr;
+    statusbar_detail::ErrorTag *m_uploadWarning = nullptr;
     statusbar_detail::ErrorTag *m_error = nullptr;
     QLabel *m_height = nullptr;
     QLabel *m_lonLat = nullptr;
+    QLabel *m_radarPolar = nullptr;
     QLabel *m_fps = nullptr;
     QPushButton *m_sourceBtn = nullptr;         // 「数据源」入口，替代原来一排按钮
     QVector<SourceItem> m_items;                // 最近一次 setSources 的内容

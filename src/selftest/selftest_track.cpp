@@ -75,10 +75,29 @@ namespace selftest {
 // 走真实的菜单导入流程（后台线程），检查航迹数、上传线段数、可见端点数、图层开关和 GL 错误
 void runTrackTest(MainWindow *w, const QString &csv, const QString &mat)
 {
+    struct SampleProfile {
+        QString csvName, matName;
+        int tracks[3], points[3];   // ADS-B、雷达平滑、雷达原始量测
+        int totalTracks() const { return tracks[0] + tracks[1] + tracks[2]; }
+    };
+    static const SampleProfile profiles[] = {
+        { QStringLiteral("2026-04-27 09-30-00.csv"), QStringLiteral("track_20251210175946.mat"),
+          { 2900, 311, 311 }, { 274081, 6098, 3776 } },
+        { QStringLiteral("fr24_adsb_20261021.csv"), QStringLiteral("track_20251210175946.mat"),
+          { 2070, 84, 84 }, { 253468, 1286, 513 } }
+    };
+    const SampleProfile *profile = nullptr;
+    for (const SampleProfile &candidate : profiles)
+        if (QFileInfo(csv).fileName() == candidate.csvName && QFileInfo(mat).fileName() == candidate.matName)
+            profile = &candidate;
+
     struct State {
         QFile log;
         QTextStream out;
         int failures = 0;
+        qint64 adsbMidTime = 0;
+        int tracks[3] = {};
+        QString testTrackKey;
         QElapsedTimer clock;
     };
     auto st = std::make_shared<State>();
@@ -120,12 +139,22 @@ void runTrackTest(MainWindow *w, const QString &csv, const QString &mat)
         };
         QTimer::singleShot(30, *poll);
     };
-    auto finish = [st]() {
-        st->out << (st->failures == 0 ? "RESULT OK" : "RESULT FAILED")
+    auto skip = [st](const QString &reason) { st->out << "SKIP " << reason << "\n"; };
+    auto checkFixture = [=](bool ok, const QString &what) {
+        if (ok || profile)
+            check(ok, what);
+        else
+            skip(what);
+    };
+    auto finish = [st, profile]() {
+        const int exitCode = st->failures ? 1 : (profile ? 0 : 2);
+        if (exitCode == 2)
+            st->out << QStringLiteral("样本未匹配，只完成通用回归\n");
+        st->out << (exitCode == 1 ? "RESULT FAILED" : exitCode == 2 ? "RESULT SKIP" : "RESULT OK")
                 << " (" << st->failures << " failures, " << st->clock.elapsed() << " ms)\n";
         st->out.flush();
         st->log.close();
-        QCoreApplication::exit(st->failures == 0 ? 0 : 1);
+        QCoreApplication::exit(exitCode);
     };
 
     // 状态栏与回放时钟一致：进度条、时间文字都必须等于 ReplayController 当前值；回放控件任何时候都显示
@@ -152,11 +181,11 @@ void runTrackTest(MainWindow *w, const QString &csv, const QString &mat)
           QStringLiteral("视图项：%1 | %2 | %3").arg(sb->heightText(), sb->lonLatText(), sb->fpsText()));
 
     // 依次导入 ADS-B、雷达、雷达原始量测
-    struct Job { TrackSource kind; QString path; int expectTracks; };
+    struct Job { TrackSource kind; QString path; };
     auto jobs = std::make_shared<QVector<Job>>(QVector<Job>{
-        { TrackSource::Adsb, csv, 2900 },
-        { TrackSource::Radar, mat, 311 },
-        { TrackSource::RadarRaw, mat, 311 } });
+        { TrackSource::Adsb, csv },
+        { TrackSource::Radar, mat },
+        { TrackSource::RadarRaw, mat } });
     auto step = std::make_shared<int>(0);
     auto conn = std::make_shared<QMetaObject::Connection>();
     auto runNext = std::make_shared<std::function<void()>>();
@@ -168,8 +197,15 @@ void runTrackTest(MainWindow *w, const QString &csv, const QString &mat)
         TrackLayer *layer = g->trackLayer();
         check(rp->start() == store->minTime() && rp->end() == store->maxTime(),
               QStringLiteral("回放范围 %1 ~ %2").arg(formatBeijingTime(rp->start()), formatBeijingTime(rp->end())));
-        // ADS-B 数据时段的中点（雷达数据早于它，已全部结束）
-        const qint64 mid = 1777253315000LL + (1777282200000LL - 1777253315000LL) / 2;
+        // 所有实测点恰好同一时刻时，先验证真实范围的播放行为，再给时钟一个可推进的范围来测控件。
+        if (!profile && store->minTime() == store->maxTime()) {
+            rp->play();
+            check(!rp->isActive() && !rp->isPlaying(), QStringLiteral("单一时刻的真实数据不能开始播放"));
+            skip(QStringLiteral("真实数据内的中间时刻跳转需要正时长，实测 0 ms（%1）").arg(formatBeijingTime(rp->start())));
+            rp->setRange(store->minTime(), store->minTime() + 650000);
+        }
+        // ADS-B 数据时段的中点；各源的已开始数从实际时间推导。
+        const qint64 mid = st->adsbMidTime;
         int expectStarted = 0;
         for (const Track &t : store->tracks())
             if (t.minTime() <= mid)
@@ -185,6 +221,8 @@ void runTrackTest(MainWindow *w, const QString &csv, const QString &mat)
             rp->setSpeed(500);
             check(sb->speedText() == QStringLiteral("500x") && !sb->isCustomSpeedShown(),
                   QStringLiteral("倍速显示 %1").arg(sb->speedText()));
+            if (rp->end() - rp->current() < 650000)
+                rp->seekTime(rp->start());
             const qint64 before = rp->current();
             rp->play();
             // 播放中每 100 ms 采样一次：状态栏必须与回放时钟同步
@@ -223,7 +261,10 @@ void runTrackTest(MainWindow *w, const QString &csv, const QString &mat)
                       QStringLiteral("自定义输入预设值 50 收回下拉：%1").arg(sb->speedText()));
                 rp->setSpeed(500);
                 const double gained = (rp->current() - before) / 1000.0;
-                check(gained > 350 && gained < 650, QStringLiteral("播放 1 s 前进 %1 s（期望约 500）").arg(gained, 0, 'f', 1));
+                if (rp->end() - before >= 650000 || profile)
+                    check(gained > 350 && gained < 650, QStringLiteral("播放 1 s 前进 %1 s（期望约 500）").arg(gained, 0, 'f', 1));
+                else
+                    skip(QStringLiteral("500x 倍速计时需要至少 650 s，剩余 %1 s").arg((rp->end() - before) / 1000.0));
                 // 一次推进到结尾
                 rp->play();
                 rp->advance(rp->end() - rp->start());
@@ -266,14 +307,10 @@ void runTrackTest(MainWindow *w, const QString &csv, const QString &mat)
     };
     auto testInteraction = [=]() {
         TrackLayer *layer = g->trackLayer();
-        // 选一条点数较多的 ADS-B 航迹，镜头对准它的中间点
-        int ti = -1;
-        for (int i = 0; i < store->size() && ti < 0; ++i)
-            if (store->tracks()[i].source == TrackSource::Adsb && store->tracks()[i].points.size() >= 100)
-                ti = i;
+        const int ti = store->indexOf(st->testTrackKey);
         check(ti >= 0, QStringLiteral("找到测试航迹 %1").arg(ti));
         if (ti < 0) {
-            finish();
+            testReplay();
             return;
         }
         const Track &t = store->tracks()[ti];
@@ -304,7 +341,7 @@ void runTrackTest(MainWindow *w, const QString &csv, const QString &mat)
                 sendMouse(QEvent::MouseButtonRelease, sp, Qt::LeftButton);
                 afterFrames([=]() {
                     if (hit < 0) {               // 前面已记 FAIL；没有命中就不再往下测，避免越界
-                        finish();
+                        testReplay();
                         return;
                     }
                     const Track &ht = store->tracks()[hit];
@@ -372,20 +409,78 @@ void runTrackTest(MainWindow *w, const QString &csv, const QString &mat)
     };
 
     auto verify = [=]() {
+        int *tracks = st->tracks;
+        qint64 points[3] = {};
+        QString preferredTrack;
+        int longest = 0;
+        qint64 adsbStart = std::numeric_limits<qint64>::max(), adsbEnd = 0;
+        for (const Track &t : store->tracks()) {
+            ++tracks[int(t.source)];
+            points[int(t.source)] += t.points.size();
+            if (t.source == TrackSource::Adsb) {
+                adsbStart = qMin(adsbStart, t.minTime());
+                adsbEnd = qMax(adsbEnd, t.maxTime());
+                if (preferredTrack.isEmpty() && t.points.size() >= 100)
+                    preferredTrack = t.key();
+                if (t.points.size() > longest) {
+                    longest = t.points.size();
+                    st->testTrackKey = t.key();
+                }
+            }
+        }
+        st->out << (profile ? QStringLiteral("PROFILE ") : QStringLiteral("SKIP 未知样本 ")) << QFileInfo(csv).fileName() << " + "
+                << QFileInfo(mat).fileName() << " ADS-B=" << tracks[0] << " Radar=" << tracks[1]
+                << " RadarRaw=" << tracks[2] << "\n";
+        for (TrackSource s : { TrackSource::Adsb, TrackSource::Radar, TrackSource::RadarRaw }) {
+            const int i = int(s);
+            const QString actual = QStringLiteral("%1 导入 %2 条 / %3 点").arg(trackSourceName(s)).arg(tracks[i]).arg(points[i]);
+            if (profile)
+                check(tracks[i] == profile->tracks[i] && points[i] == profile->points[i],
+                      actual + QStringLiteral("（期望 %1 条 / %2 点）").arg(profile->tracks[i]).arg(profile->points[i]));
+            else
+                skip(actual + QStringLiteral("，无固定基数档案"));
+        }
+        if (!preferredTrack.isEmpty())
+            st->testTrackKey = preferredTrack;
+        else if (longest > 0) {
+            const QString reason = QStringLiteral("无至少 100 点的 ADS-B 航迹，最长 %1 点，使用该航迹验证交互")
+                                       .arg(longest);
+            if (profile)
+                check(false, reason);
+            else
+                skip(reason);
+        }
+        if (tracks[0] == 0 || tracks[1] == 0 || tracks[2] == 0) {
+            check(false, QStringLiteral("三路导入后缺少测试航迹，实测 %1 / %2 / %3").arg(tracks[0]).arg(tracks[1]).arg(tracks[2]));
+            finish();
+            return;
+        }
+        st->adsbMidTime = adsbStart + (adsbEnd - adsbStart) / 2;
         TrackLayer *layer = g->trackLayer();
         st->out << "layer: segments=" << layer->segmentCount() << " visible=" << layer->visibleTrackCount()
                 << " | " << g->debugInfo() << "\n";
         check(g->isGlReady(), QStringLiteral("GL 就绪（地球 + 航迹着色器）"));
-        check(store->size() == 2900 + 311 + 311, QStringLiteral("总航迹数 %1（期望 3522）").arg(store->size()));
-        check(store->pointCount() == 274081 + 6098 + 3776,
-              QStringLiteral("总点数 %1（期望 283955）").arg(store->pointCount()));
-        // 下界：相邻两点位置不同的线段数（长线段还会细分，所以实际上传数 >= 下界）
+        if (profile) {
+            check(store->size() == profile->totalTracks(), QStringLiteral("总航迹数 %1（期望 %2）").arg(store->size()).arg(profile->totalTracks()));
+            const int totalPoints = profile->points[0] + profile->points[1] + profile->points[2];
+            check(store->pointCount() == totalPoints, QStringLiteral("总点数 %1（期望 %2）").arg(store->pointCount()).arg(totalPoints));
+        } else {
+            skip(QStringLiteral("无固定总量档案，实际 %1 条 / %2 点").arg(store->size()).arg(store->pointCount()));
+        }
+        // 相邻非重复点至少生成一段；长边按半度细分，经度按赤道尺度估算上界。
         int minSegs = 0;
+        qint64 maxSegs = 0;
         for (const Track &t : store->tracks())
-            for (int j = 1; j < t.points.size(); ++j)
-                if (t.points[j].lat != t.points[j - 1].lat || t.points[j].lon != t.points[j - 1].lon)
-                    ++minSegs;
-        check(layer->segmentCount() >= minSegs && layer->segmentCount() < minSegs * 2,
+            for (int j = 1; j < t.points.size(); ++j) {
+                const double lat = qAbs(t.points[j].lat - t.points[j - 1].lat);
+                const double lon = qAbs(t.points[j].lon - t.points[j - 1].lon);
+                if (lat == 0 && lon == 0)
+                    continue;
+                ++minSegs;
+                maxSegs += qBound(1, qCeil(qMax(lat, qMin(lon, 360.0 - lon)) / 0.5), 256);
+            }
+        check(layer->segmentCount() >= minSegs && layer->segmentCount() <= maxSegs
+                  && (!profile || layer->segmentCount() < 2LL * minSegs),
               QStringLiteral("已上传线段 %1（非重复线段 %2）").arg(layer->segmentCount()).arg(minSegs));
         check(layer->visibleTrackCount() == store->size(),
               QStringLiteral("可见端点 %1").arg(layer->visibleTrackCount()));
@@ -405,20 +500,24 @@ void runTrackTest(MainWindow *w, const QString &csv, const QString &mat)
         }
 
         // 状态栏数据源项：ADS-B 整体一项，雷达 / 原始量测按文件各一项（与 RadarView 一致）
-        const QStringList expectSources = { QStringLiteral("ADS-B:2900"), QStringLiteral("Radar:311"), QStringLiteral("RadarRaw:311") };
-        check(sb->sourceTexts() == expectSources && sb->trackCountText() == QStringLiteral("航迹: 3522"),
+        const QStringList expectSources = { QStringLiteral("ADS-B:%1").arg(tracks[0]),
+                                            QStringLiteral("Radar:%1").arg(tracks[1]),
+                                            QStringLiteral("RadarRaw:%1").arg(tracks[2]) };
+        check(sb->sourceTexts() == expectSources && sb->trackCountText() == QStringLiteral("航迹: %1").arg(store->size()),
               QStringLiteral("状态栏数据源 %1 | %2").arg(sb->sourceTexts().join(QLatin1Char(' ')), sb->trackCountText()));
         check(sb->errorText().isEmpty(), QStringLiteral("没有错误提示"));
 
         // 点击状态栏 ADS-B 项隐藏，可见端点应只剩雷达两组；再点一次恢复
         sb->clickSource(0);
         afterFrames([=]() {
-            check(layer->visibleTrackCount() == 622 && sb->sourceTexts().value(0) == QStringLiteral("off ADS-B:2900"),
-                  QStringLiteral("点击状态栏隐藏 ADS-B 后可见端点 %1（期望 622），%2")
-                      .arg(layer->visibleTrackCount()).arg(sb->sourceTexts().value(0)));
+            const int radarTracks = tracks[1] + tracks[2];
+            check(layer->visibleTrackCount() == radarTracks && sb->sourceTexts().value(0) == QStringLiteral("off ") + expectSources[0],
+                  QStringLiteral("点击状态栏隐藏 ADS-B 后可见端点 %1（期望 %2），%3")
+                      .arg(layer->visibleTrackCount()).arg(radarTracks).arg(sb->sourceTexts().value(0)));
             sb->clickSource(1);
             afterFrames([=]() {
-                check(layer->visibleTrackCount() == 311, QStringLiteral("再隐藏 Radar 后可见端点 %1（期望 311）").arg(layer->visibleTrackCount()));
+                check(layer->visibleTrackCount() == tracks[2], QStringLiteral("再隐藏 Radar 后可见端点 %1（期望 %2）")
+                          .arg(layer->visibleTrackCount()).arg(tracks[2]));
                 sb->clickSource(0);
                 sb->clickSource(1);
                 afterFrames([=]() {
@@ -443,6 +542,7 @@ void runTrackTest(MainWindow *w, const QString &csv, const QString &mat)
 
     // ---- 新功能：入库与启动加载、管理面板、标签、点迹、筛选、旗标、标尺 ----
     *testFeatures = [=]() {
+        const int total = st->tracks[0] + st->tracks[1] + st->tracks[2];
         // 等后台入库结束（最多 60 秒）
         auto waitPersist = std::make_shared<std::function<void(std::function<void()>)>>();
         *waitPersist = [w](std::function<void()> next) {
@@ -462,8 +562,8 @@ void runTrackTest(MainWindow *w, const QString &csv, const QString &mat)
             TrackLayer *layer = g->trackLayer();
             check(!w->isPersisting() && sb->loadingText().isEmpty(), QStringLiteral("后台入库完成，状态栏不再显示保存中"));
             const ManageStats ds = trackdb::stats();
-            check(ds.totalTracks == 3522 && ds.totalBatches == 3,
-                  QStringLiteral("数据库：%1 条航迹，%2 个批次（期望 3522 / 3）").arg(ds.totalTracks).arg(ds.totalBatches));
+            check(ds.totalTracks == total && ds.totalBatches == 3,
+                  QStringLiteral("数据库：%1 条航迹，%2 个批次（期望 %3 / 3）").arg(ds.totalTracks).arg(ds.totalBatches).arg(total));
             // 启动加载：从数据库读回的内容与内存一致
             const QVector<Track> back = trackdb::loadAll();
             qint64 pts = 0;
@@ -517,7 +617,8 @@ void runTrackTest(MainWindow *w, const QString &csv, const QString &mat)
                             snrRead = true;
                             break;
                         }
-                check(snrRead, QStringLiteral("雷达 MAT 的关联点列 SNR 已读入"));
+                checkFixture(snrRead, QStringLiteral("雷达 MAT 首条航迹关联点列 SNR，%1 个点，存在有效值=%2")
+                                      .arg(radar >= 0 ? store->tracks()[radar].rawPoints.size() : 0).arg(snrRead));
                 bool rawSnr = false;
                 if (raw >= 0)
                     for (const TrackPoint &p : store->tracks()[raw].points)
@@ -525,7 +626,8 @@ void runTrackTest(MainWindow *w, const QString &csv, const QString &mat)
                             rawSnr = true;
                             break;
                         }
-                check(rawSnr, QStringLiteral("原始测量点迹（asscPointList）自带的 SNR 已读入"));
+                checkFixture(rawSnr, QStringLiteral("首条原始测量点迹（asscPointList）SNR，%1 个点，存在有效值=%2")
+                                     .arg(raw >= 0 ? store->tracks()[raw].points.size() : 0).arg(rawSnr));
             }
             // 同一数据源的不同文件颜色互不相同：Radar 与 RadarRaw 来自同一个 .mat，再导入一个 Radar 文件
             const QColor c1 = store->fileColor(TrackSource::Radar, QStringLiteral("Radar"));
@@ -591,7 +693,8 @@ void runTrackTest(MainWindow *w, const QString &csv, const QString &mat)
                     else
                         ++mixed;
                 }
-                check(ti >= 0 && sameFile > 1 && colored == sameFile && mixed == 0
+                checkFixture(sameFile > 1, QStringLiteral("验证跨航迹改色需要同一批次至少 2 条，实测 %1 条").arg(sameFile));
+                check(ti >= 0 && sameFile >= 1 && colored == sameFile && mixed == 0
                           && store->fileColor(t0.source, t0.fileName) == QColor("#12AB34"),
                       QStringLiteral("右键改色：数据源 %1::%2 的 %3 条航迹一起变色")
                           .arg(trackSourceName(t0.source), t0.fileName).arg(sameFile));
@@ -604,9 +707,11 @@ void runTrackTest(MainWindow *w, const QString &csv, const QString &mat)
             w->activatePanel(PanelId::Manage);
             ManagePanel *mp = w->managePanel();
             ManageState *ms = w->manageState();
-            check(w->activePanel() == int(PanelId::Manage) && mp->totalCount() == 3522 && mp->rowCount() == 100,
+            const int firstPageSize = qMin(total, 100);
+            check(w->activePanel() == int(PanelId::Manage) && mp->totalCount() == total && mp->rowCount() == firstPageSize,
                   QStringLiteral("管理面板 共 %1 条，本页 %2 行，%3").arg(mp->totalCount()).arg(mp->rowCount()).arg(mp->pageText()));
-            check(mp->statsText().startsWith(QStringLiteral("总计 3522 条 | ADS-B 2900 雷达 311 原始 311 | ")),
+            check(mp->statsText().startsWith(QStringLiteral("总计 %1 条 | ADS-B %2 雷达 %3 原始 %4 | ")
+                      .arg(total).arg(st->tracks[0]).arg(st->tracks[1]).arg(st->tracks[2])),
                   QStringLiteral("统计栏：%1").arg(mp->statsText()));
             const QString icao = mp->rows().value(0).icao;
             mp->setSearchText(icao.toLower());
@@ -621,7 +726,7 @@ void runTrackTest(MainWindow *w, const QString &csv, const QString &mat)
                   QStringLiteral("无匹配提示：%1").arg(mp->emptyText()));
             mp->clickResetFilters();
             mp->clickSort(ManageModel::Pts);
-            bool asc = mp->rowCount() == 100;
+            bool asc = mp->rowCount() == firstPageSize;
             for (int i = 1; i < mp->rows().size(); ++i)
                 asc = asc && mp->rows()[i - 1].pointCount <= mp->rows()[i].pointCount;
             mp->clickSort(ManageModel::Pts);
@@ -629,25 +734,25 @@ void runTrackTest(MainWindow *w, const QString &csv, const QString &mat)
             check(asc && desc, QStringLiteral("点数列排序 升序=%1 降序=%2").arg(asc).arg(desc));
 
             // 勾选显示：地图只显示可见集合，回放范围跟随
-            const ManageRow r0 = mp->rows()[0];
+            const ManageRow r0 = mp->rows().value(0);
             mp->clickEye(0);
             const int ti0 = store->indexOf(r0.trackKey());
             check(w->displayedTrackCount() == 1 && ti0 >= 0
                       && w->replay()->start() == store->tracks()[ti0].minTime() && w->replay()->end() == store->tracks()[ti0].maxTime(),
                   QStringLiteral("勾选 1 条后地图显示 %1 条，回放范围为该航迹").arg(w->displayedTrackCount()));
-            check(mp->toolbarText() == QStringLiteral("匹配 3522 条 · 本页 100 条 · 地图可见 1 条"), mp->toolbarText());
+            check(mp->toolbarText() == QStringLiteral("匹配 %1 条 · 本页 %2 条 · 地图可见 1 条").arg(total).arg(firstPageSize), mp->toolbarText());
             mp->clickClearMap();
-            check(w->displayedTrackCount() == 3522, QStringLiteral("清空地图后显示 %1 条").arg(w->displayedTrackCount()));
+            check(w->displayedTrackCount() == store->size(), QStringLiteral("清空地图后显示 %1 条").arg(w->displayedTrackCount()));
 
             // 删除（软删除）与撤销
-            const QString delKey = mp->rows()[0].trackKey();
+            const QString delKey = mp->rows().value(0).trackKey();
             mp->deleteRow(0);
-            check(store->size() == 3521 && store->indexOf(delKey) < 0 && mp->totalCount() == 3521
+            check(store->size() == total - 1 && store->indexOf(delKey) < 0 && mp->totalCount() == total - 1
                       && w->undoToast()->text().startsWith(QStringLiteral("已删除")),
                   QStringLiteral("删除后内存 %1 条，面板 %2 条，提示 [%3]").arg(store->size()).arg(mp->totalCount()).arg(w->undoToast()->text()));
-            check(trackdb::loadAll().size() == 3521, QStringLiteral("删除的航迹下次启动不加载"));
+            check(trackdb::loadAll().size() == total - 1, QStringLiteral("删除的航迹下次启动不加载"));
             ms->undoDelete();
-            check(store->size() == 3522 && store->indexOf(delKey) >= 0 && mp->totalCount() == 3522
+            check(store->size() == total && store->indexOf(delKey) >= 0 && mp->totalCount() == total
                       && ms->isVisible(delKey) && w->undoToast()->text().isEmpty(),
                   QStringLiteral("撤销后恢复 %1 条，并加入地图可见集合").arg(store->size()));
             ms->clearVisible();
@@ -657,10 +762,12 @@ void runTrackTest(MainWindow *w, const QString &csv, const QString &mat)
             {
                 FilterPanel *fp0 = w->filterPanel();
                 SpatialLasso *ls = w->spatialLasso();
-                int ti = -1;
-                for (int i = 0; i < store->size() && ti < 0; ++i)
-                    if (store->tracks()[i].source == TrackSource::Adsb && store->tracks()[i].points.size() >= 100)
-                        ti = i;
+                const int ti = store->indexOf(st->testTrackKey);
+                if (ti < 0) {
+                    check(false, QStringLiteral("撤销后找不到套索测试航迹 %1").arg(st->testTrackKey));
+                    finish();
+                    return;
+                }
                 const Track &tt = store->tracks()[ti];
                 const TrackPoint mid = tt.points[tt.points.size() / 2];
                 const double d = 0.05;      // 小方框：只圈住航迹中点附近，保证命中数远小于总数
@@ -675,7 +782,8 @@ void runTrackTest(MainWindow *w, const QString &csv, const QString &mat)
                 for (const LassoVertex &v : poly)
                     ls->addVertex(v.lat, v.lon);
                 ls->closePolygon();        // closed() → 写筛选状态 → applyDisplay → 管理系统查询
-                check(expect >= 1 && expect < store->size(),
+                checkFixture(expect < store->size(), QStringLiteral("小套索外至少有 1 条航迹，实测 %1 条").arg(store->size() - expect));
+                check(expect >= 1,
                       QStringLiteral("套索区域命中 %1 条（库内共 %2 条）").arg(expect).arg(store->size()));
                 check(mp->totalCount() == expect,
                       QStringLiteral("管理系统空间查询 共 %1 条（期望 %2）").arg(mp->totalCount()).arg(expect));
@@ -734,10 +842,7 @@ void runTrackTest(MainWindow *w, const QString &csv, const QString &mat)
                 check(GlobeWidget::trackLabel(store->tracks()[0]).size() > 0, QStringLiteral("标签文字 %1").arg(GlobeWidget::trackLabel(store->tracks()[0])));
                 w->toggleLabels();
                 // 点迹：选一条点数较多的 ADS-B 航迹
-                int ti = -1;
-                for (int i = 0; i < store->size() && ti < 0; ++i)
-                    if (store->tracks()[i].source == TrackSource::Adsb && store->tracks()[i].points.size() >= 100)
-                        ti = i;
+                const int ti = store->indexOf(st->testTrackKey);
                 const Track &t = store->tracks()[ti];
                 w->togglePointDots(ti);
                 w->isolateTrack(ti);     // 单独显示，保证鼠标处拾取到的就是这条（ADS-B 航迹很密）
@@ -774,8 +879,12 @@ void runTrackTest(MainWindow *w, const QString &csv, const QString &mat)
                         w->togglePointDots(ti);
                         // 时间筛选
                         FilterPanel *fp = w->filterPanel();
-                        const qint64 midT = 1777253315000LL + (1777282200000LL - 1777253315000LL) / 2;
-                        const qint64 lo = midT / 60000 * 60000 - 1800000, hi = lo + 3600000;
+                        // 用真实点所在的北京时间日期，保证只填结束时间时不会跨日。
+                        const qint64 anchor = mid.t;
+                        const qint64 bjOffset = 8LL * 3600000;
+                        const qint64 day = (anchor + bjOffset) / 86400000 * 86400000 - bjOffset;
+                        const qint64 lo = qBound<qint64>(day, anchor / 60000 * 60000 - 1800000, day + 23 * 3600000 - 60000);
+                        const qint64 hi = lo + 3600000;
                         int expect = 0;
                         for (const Track &tr : store->tracks()) {
                             bool any = false;
@@ -791,7 +900,9 @@ void runTrackTest(MainWindow *w, const QString &csv, const QString &mat)
                         check(fp->errorText() == QStringLiteral("起始时间必须早于结束时间"), QStringLiteral("时间顺序校验：%1").arg(fp->errorText()));
                         fp->setInputs(lo, hi);
                         fp->clickApply();
-                        check(w->displayedTrackCount() == expect && w->replay()->start() >= lo && w->replay()->end() <= hi,
+                        const bool replayRangeOk = expect ? w->replay()->start() >= lo && w->replay()->end() <= hi
+                                                         : w->replay()->start() == 0 && w->replay()->end() == 0;
+                        check(w->displayedTrackCount() == expect && replayRangeOk,
                               QStringLiteral("时间筛选后显示 %1 条（期望 %2），回放 %3 ~ %4").arg(w->displayedTrackCount()).arg(expect)
                                   .arg(formatBeijingTime(w->replay()->start()), formatBeijingTime(w->replay()->end())));
                         fp->clickClear();
@@ -827,9 +938,9 @@ void runTrackTest(MainWindow *w, const QString &csv, const QString &mat)
                         check(w->displayedTrackCount() == expectPc,
                               QStringLiteral("ADS-B ≥100 点筛选后显示 %1 条（期望 %2）").arg(w->displayedTrackCount()).arg(expectPc));
                         fp->setPointCount(TrackSource::Adsb, false, -1, -1);
-                        check(w->displayedTrackCount() == 3522, QStringLiteral("取消点数筛选后显示 %1 条").arg(w->displayedTrackCount()));
+                        check(w->displayedTrackCount() == store->size(), QStringLiteral("取消点数筛选后显示 %1 条").arg(w->displayedTrackCount()));
                         afterFrames([=]() {
-                            check(layer->visibleTrackCount() == 3522, QStringLiteral("筛选清除后端点 %1").arg(layer->visibleTrackCount()));
+                            check(layer->visibleTrackCount() == store->size(), QStringLiteral("筛选清除后端点 %1").arg(layer->visibleTrackCount()));
                             // 旗标：双击放置 / 双击删除；勾选两个测距
                             FlagStore *fs = w->flagStore();
                             const QPointF c(g->width() / 2.0, g->height() / 2.0);
@@ -871,7 +982,7 @@ void runTrackTest(MainWindow *w, const QString &csv, const QString &mat)
                                     // 设置面板：字号全局缩放（10–20 钳制），回到 14 后 rem 换算还原
                                     w->activatePanel(PanelId::Settings);
                                     SettingsPanel *sp = w->settingsPanel();
-                                    check(int(PanelId::Count) == 4 && w->activePanel() == int(PanelId::Settings),
+                                    check(int(PanelId::Count) == 5 && w->activePanel() == int(PanelId::Settings),
                                           QStringLiteral("侧栏面板 %1 个，设置面板已打开").arg(int(PanelId::Count)));
                                     sp->setFontValue(18);
                                     check(UiScale::instance()->basePx() == 18 && ui::px(1.0) == 18 && ui::px(0.786) == 14,
@@ -980,25 +1091,61 @@ void runTrackTest(MainWindow *w, const QString &csv, const QString &mat)
                                                   QStringLiteral("清空所有点迹显示：右键显示的航迹点迹被全部取消"));
                                         }
                                         if (resetAll) {
-                                            w->filterPanel()->setPointCount(TrackSource::Adsb, true, 100, -1);
+                                            FilterPanel *filters = w->filterPanel();
+                                            const TrackFilterState *state = w->filterPanelState();
+                                            ManageState *manage = w->manageState();
+                                            SpatialLasso *lasso = w->spatialLasso();
+                                            filters->setInputs(store->minTime(), store->maxTime() + 60000);
+                                            filters->clickApply();
+                                            for (TrackSource s : { TrackSource::Adsb, TrackSource::Radar, TrackSource::RadarRaw })
+                                                filters->setPointCount(s, true, 2, 100);
                                             w->isolateTrack(1);
                                             QStringList visKeys;
                                             for (int i = 0; i < qMin(5, store->size()); ++i)
                                                 visKeys << store->tracks().at(i).key();
-                                            w->manageState()->showAll(visKeys);
+                                            manage->showAll(visKeys);
+                                            const TrackPoint &p = store->tracks().first().points.first();
+                                            lasso->activate();
+                                            lasso->addVertex(p.lat - 0.05, p.lon - 0.05);
+                                            lasso->addVertex(p.lat - 0.05, p.lon + 0.05);
+                                            lasso->addVertex(p.lat + 0.05, p.lon);
+                                            lasso->closePolygon();
+                                            manage->addHighlight(store->tracks().first().id);
+                                            w->managePanel()->setSearchText(QStringLiteral("no matches"));
+                                            manage->page = 2;
                                             if (hideAll)
                                                 hideAll->trigger();     // 再全部隐藏
+                                            check(state->hasSpatialFilter() && manage->spatialQueryActive()
+                                                      && state->timeActive && !manage->highlighted().isEmpty()
+                                                      && !manage->visibleKeys().isEmpty() && w->displayedTrackCount() == visKeys.size(),
+                                                  QStringLiteral("重置前套索、时间、高亮与可见集合均已生效"));
+                                            const int before = w->property("applyDisplayCount").toInt();
+                                            // 每次 reloadPage 完成查询后用 setRows 重置管理表格模型。
+                                            int pageQueries = 0;
+                                            ManageModel *model = w->managePanel()->findChild<ManageModel *>();
+                                            const auto countPages = QObject::connect(model, &ManageModel::modelReset, w,
+                                                                                     [&pageQueries]() { ++pageQueries; });
                                             resetAll->trigger();
-                                            int shownChipsNow = 0;
-                                            const QStringList chipsNow = sb->sourceTexts();
-                                            for (const QString &s : chipsNow)
-                                                if (!s.startsWith(QStringLiteral("off ")))
-                                                    ++shownChipsNow;
+                                            QObject::disconnect(countPages);
+                                            check(pageQueries == 1, QStringLiteral("重置所有筛选查询管理分页 %1 次（期望 1）").arg(pageQueries));
+                                            const int calls = w->property("applyDisplayCount").toInt() - before;
+                                            check(calls == 1, QStringLiteral("重置所有筛选调用 applyDisplay %1 次（期望 1）").arg(calls));
+                                            check(!state->hasSpatialFilter() && state->spatialPolygon.isEmpty()
+                                                      && lasso->vertices().isEmpty() && !lasso->isActive() && !lasso->isClosed()
+                                                      && !manage->spatialQueryActive() && manage->spatialKeys().isEmpty(),
+                                                  QStringLiteral("重置后空间几何判定条件关闭、套索顶点与管理空间查询清空"));
+                                            check(!state->timeActive && state->timeMin == 0 && state->timeMax == 0,
+                                                  QStringLiteral("重置后时间筛选清空"));
+                                            for (const TrackFilterState::PointCount &pc : state->pc)
+                                                check(!pc.enabled && pc.min == -1 && pc.max == -1, QStringLiteral("重置后点数筛选与上下限清空"));
+                                            check(manage->highlighted().isEmpty() && manage->filter.searchText.isEmpty()
+                                                      && manage->page == 1 && w->managePanel()->totalCount() == store->size()
+                                                      && !w->managePanel()->spatialChipVisible(),
+                                                  QStringLiteral("重置后管理面板清除高亮与查询，并回到全库第一页"));
                                             check(w->displayedTrackCount() == store->size()
                                                       && w->isolatedTrack() < 0
-                                                      && w->manageState()->visibleKeys().isEmpty()
-                                                      && !w->filterPanelState()->pc[0].enabled
-                                                      && shownChipsNow == chipsNow.size()
+                                                      && manage->visibleKeys().isEmpty()
+                                                      && shownChips() == sb->sourceTexts().size()
                                                       && (!hideAll || hideAll->text() == QStringLiteral("隐藏所有数据源")),
                                                   QStringLiteral("重置所有筛选：%1 条全部显示、单独显示/可见集合/点数筛选清空、数据源恢复显示")
                                                       .arg(w->displayedTrackCount()));
@@ -1019,7 +1166,7 @@ void runTrackTest(MainWindow *w, const QString &csv, const QString &mat)
                                     int radarLeft = 0;
                                     for (const Track &tr : store->tracks())
                                         radarLeft += tr.source == TrackSource::Radar;
-                                    check(delOk && after.totalBatches == 2 && after.totalTracks == 3522 - radarCount
+                                    check(delOk && after.totalBatches == 2 && after.totalTracks == total - radarCount
                                               && store->size() == before - radarCount && radarLeft == 0
                                               && trackdb::loadBatchTracks(radarId).isEmpty(),
                                           QStringLiteral("硬删除 Radar 批次 %1 条：库内剩 %2 条 / %3 批次，内存 %4 条 %5")

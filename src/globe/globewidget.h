@@ -14,13 +14,17 @@
 #include "drawingmanager.h"
 #include "globecamera.h"
 #include "globedrawcontroller.h"
+#include "globeoverlay.h"
 #include "globesurface.h"
 #include "tilesource.h"
+#include "trackanalysis.h"
+#include "trackdiag.h"
 #include "tracklayer.h"
 
 class GlobeOverlay;
 class NetTileSource;
 class FlagStore;
+class RadarSiteStore;
 class RulerState;
 class SpatialLasso;
 struct Track;
@@ -58,6 +62,25 @@ public:
     QString debugInfo() const;
     // 相机对准某经纬度（度），altKm 为离地高度
     void lookAt(double lonDeg, double latDeg, double altKm);
+    // 相机自动缩放到指定 WGS84 经纬度包围盒（右键「缩放至该航迹」等）
+    void fitGeoBounds(double minLon, double maxLon, double minLat, double maxLat);
+    // 地图定位高亮准星（点迹表双击定位 / 时序曲线光标定位）
+    void setFocusPoint(double lonDeg, double latDeg, const QString &label = QString());
+    void clearFocusPoint();
+    bool hasFocusPoint() const { return m_focusValid; }
+    // 同航迹滤波叠加对比（关联点 / 预测点 / 新息残差线）
+    void setFilterOverlay(const GlobeOverlay::FilterOverlayState &st);
+    const GlobeOverlay::FilterOverlayState &filterOverlay() const { return m_filterOverlay; }
+    // 两航迹误差对比连线叠加
+    void setCompareLinks(const QVector<trackanalysis::TrackDiffSample> &samples, int maxErrIdx, bool visible);
+    // 航迹诊断叠加：断航波门尸检 / 断批重起桥接 / 未关联漏网点迹链
+    void setGateAutopsyOverlay(const trackdiag::GateAutopsyResult &res, bool visible);
+    void setFragmentBridgeOverlay(int idxA, int idxB, bool visible);
+    void setOrphanClusterOverlay(const trackdiag::OrphanDetCluster &cluster, const Point3dDataset *detData, bool visible);
+    void clearDiagnosticsOverlay();
+    int filterOverlayItemsDrawn() const;
+    int compareLinksDrawn() const;
+    int diagnosticsItemsDrawn() const;
     // 当前相机（WGS84 经纬度 + 离地高度 km），用于退出前保存 / 启动时恢复视角
     void cameraView(double *lonDeg, double *latDeg, double *altKm) const;
     void setCameraView(double lonDeg, double latDeg, double altKm);
@@ -66,6 +89,9 @@ public:
     void setTrackStore(const TrackStore *store);
     TrackLayer *trackLayer() { return &m_trackLayer; }
 
+    // 雷达站址与 PPI 极坐标网格（数据由主窗口持有）
+    void setRadarSites(RadarSiteStore *sites);
+    int radarPpiPrimitivesDrawn() const;
     // 旗标 / 标尺（数据由主窗口持有）
     void setMapTools(FlagStore *flags, RulerState *ruler);
     // 空间套索（交互状态由主窗口持有；激活后左键逐点/自由手绘，双击或右键闭合）
@@ -140,6 +166,7 @@ signals:
     // 相机被用户改动（拖动结束 / 滚轮 / 复位 / 定位）：主窗口据此持久化视角
     void cameraChanged();
     void trackClicked(int index);                              // 左键单击（未拖动），空白处为 -1
+    void trackMultiSelectClicked(int index);                   // Ctrl + 左键单击：多选对比隔离
     void trackHovered(int index);                              // 悬停的航迹变化（离开为 -1）
     void trackContextMenuRequested(int index, const QPoint &globalPos);   // 右键，空白处为 -1
     void flagContextMenuRequested(const QString &flagId, const QPoint &globalPos);
@@ -178,10 +205,28 @@ private:
     GlobeOverlay *m_overlay = nullptr;       // 叠加层（透明子控件）
 
     FlagStore *m_flags = nullptr;
+    RadarSiteStore *m_radarSites = nullptr;
     RulerState *m_ruler = nullptr;
     SpatialLasso *m_lasso = nullptr;
     DrawingManager *m_draw = nullptr;
     int m_tipTrack = -1, m_tipPoint = -1;
+    bool m_focusValid = false;
+    double m_focusLon = 0.0, m_focusLat = 0.0;
+    QString m_focusLabel;
+    GlobeOverlay::FilterOverlayState m_filterOverlay;
+    QVector<trackanalysis::TrackDiffSample> m_compareSamples;
+    int m_compareMaxIdx = -1;
+    bool m_compareLinksVisible = false;
+    trackdiag::GateAutopsyResult m_gateAutopsy;
+    bool m_gateAutopsyVisible = false;
+    int m_fragmentIdxA = -1;
+    int m_fragmentIdxB = -1;
+    bool m_fragmentBridgeVisible = false;
+    QVector<GlobeOverlay::DiagOrphanPoint> m_orphanPoints;
+    int m_orphanClusterId = 0;
+    int m_orphanPointCount = 0;
+    float m_orphanMeanSnr = 0.0f;
+    bool m_orphanClusterVisible = false;
 
     std::unique_ptr<TileSource> m_tiles;
     NetTileSource *m_online = nullptr;       // 在线底图（天地图），为空表示离线模式

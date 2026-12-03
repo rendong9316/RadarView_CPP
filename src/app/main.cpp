@@ -49,6 +49,13 @@ int main(int argc, char *argv[])
     loadBundledFonts();
     const QStringList args = app.arguments();
 #ifdef RADARVIEW_WITH_SELFTEST
+    const int pf = args.indexOf(QStringLiteral("--perftest"));
+    if (pf >= 0 && (pf + 2 >= args.size()
+            || args.at(pf + 1).startsWith(QLatin1String("--"))
+            || args.at(pf + 2).startsWith(QLatin1String("--")))) {
+        qWarning("Usage: RadarView --perftest <track.mat> <detPointDir> [adsb.csv]");
+        return 2;
+    }
     const int pt = args.indexOf(QStringLiteral("--parsetest"));
     if (pt >= 0 && pt + 2 < args.size())
         return selftest::runParseTest(args.at(pt + 1), args.at(pt + 2));
@@ -84,7 +91,10 @@ int main(int argc, char *argv[])
 
     // 自检：数据库和设置用 exe 旁的临时文件（启动时清空），确认框自动通过
 #ifdef RADARVIEW_WITH_SELFTEST
-    const bool testRun = args.contains(QStringLiteral("--selftest")) || args.contains(QStringLiteral("--tracktest"));
+    const bool testRun = args.contains(QStringLiteral("--selftest"))
+                      || args.contains(QStringLiteral("--tracktest"))
+                      || args.contains(QStringLiteral("--debugtest"))
+                      || pf >= 0;
 #else
     const bool testRun = false;
 #endif
@@ -101,6 +111,7 @@ int main(int argc, char *argv[])
     }
 
     UiScale::instance()->applyAppFont();   // 按保存的根字号缩放默认字体（自检时读的是临时设置）
+    Theme::instance()->installGlobalStyle();   // 全局基础样式：QToolTip / QMessageBox / 滚动条随主题统一
 
     MainWindow w;
     // 启动自动最大化（保留任务栏）；自检/tracktest 保持普通窗口，便于断言布局
@@ -236,6 +247,18 @@ int main(int argc, char *argv[])
     const int tt = args.indexOf(QStringLiteral("--tracktest"));
     if (tt >= 0 && tt + 2 < args.size())
         selftest::runTrackTest(&w, args.at(tt + 1), args.at(tt + 2));
+    const int dt = args.indexOf(QStringLiteral("--debugtest"));
+    if (dt >= 0 && dt + 2 < args.size()) {
+        const QString csv = (dt + 3 < args.size() && !args.at(dt + 3).startsWith(QLatin1String("--")))
+                                ? args.at(dt + 3) : QString();
+        selftest::runDebugTest(&w, args.at(dt + 1), args.at(dt + 2), csv);
+    }
+    // 交互性能基线：--perftest <track.mat> <detPointDir> [adsb.csv]，写 perftest.log
+    if (pf >= 0) {
+        const QString csv = (pf + 3 < args.size() && !args.at(pf + 3).startsWith(QLatin1String("--")))
+                                ? args.at(pf + 3) : QString();
+        selftest::runPerfTest(&w, args.at(pf + 1), args.at(pf + 2), csv);
+    }
 #endif
 
     return app.exec();

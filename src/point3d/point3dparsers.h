@@ -36,7 +36,7 @@ bool parseDetPointFiles(const QStringList &paths, Point3dDataset *out, QStringLi
                         int maxFrames = 0);
 
 // 连续性评分：原地写入每个 frame.continuity（与 points 等长，0..1）。
-// 已取消的帧评分置 0，不影响已有数据。
+// 收到取消请求即返回，调用方丢弃未完成的快照。
 void computeContinuity(QVector<DetPointFrame> &frames, const ContinuityConfig &cfg,
                        const Point3dProgressFn &progress = Point3dProgressFn(),
                        const Point3dCancelFn &cancelled = Point3dCancelFn());

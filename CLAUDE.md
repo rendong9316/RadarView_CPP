@@ -98,7 +98,7 @@ VSCode 风格的 Qt 外壳 + 自研 3D 地球（WGS84 椭球，加载本地 mbti
 - 渲染只用 QPainter（不用 GL）：正交投影、turbo 色标、深度分桶、LOD 抽样；画布是固定深色背景，工具条/状态栏跟随主题。
 - **坐标轴刻度**：数字字号跟随「标签大小」（`m_labelScale`）；刻度数量按"轴在屏幕上的实际长度 ÷ 文字占位"自适应（3–16 个：放大时更密，字号调大时自动变稀，不重叠）；刻度与轴标题由 `drawAxisTicks()` 在**数据之后**绘制——放在 `drawGridAndAxes()` 里会被密集点云盖住。
 - **高级参数页是实时生效的**（没有「应用」按钮）：所有控件改动即时写设置；
-  - 连续性参数（帧间隔/距离/速度/方位尺度）改动后 400ms 防抖重算当前数据的连续性（点的尺寸/透明度立刻变）；
+  - 连续性参数（帧间隔/距离/速度/方位尺度）改动后 400ms 防抖重算当前数据的连续性（点的尺寸/透明度立刻变）；每窗口最多运行一个可取消的工作线程任务，回填前在主线程校验版本；工作线程只计算数据，不访问 QWidget / QPainter / GL / QSettings / 数据库；
   - **最小航迹长度**（`point3d.min_track_length`，对应 MATLAB `MinTrackLength`）在重建叠加航迹时过滤"两套点列里较多的那套也少于 N 点"的短航迹；
   - **航迹距离缩放**（`point3d.track_range_scale`，`TrackRangeScale`）在 `overlayFromTrack` 里乘到叠加点的 prange 上（只影响显示）；
   - **强连续阈值**（`point3d.strong_threshold`，`StrongContinuityThreshold`）只用于状态栏/标题里的"强连续"计数（与 MATLAB 一致：`sum(continuity >= threshold)`），不影响点的大小/透明度；
@@ -123,20 +123,22 @@ VSCode 风格的 Qt 外壳 + 自研 3D 地球（WGS84 椭球，加载本地 mbti
 - 「文件 → 清空航迹」已**取消**（只清内存不动库，纯鸡肋，用户要求删掉），不要再加回来。
 - 「视图」菜单自下而上三组整体操作（`m_hideAllSourcesAction` / `m_resetFiltersAction` / `m_clearDotsAction`）：
   - **隐藏所有数据源 / 显示所有数据源**（同一个 QAction，文字由真实显隐状态推导）：点一下把 ADS-B 与每个导入文件组全部隐藏；**当实际状态是"全部隐藏"时**（不管按钮干的还是用户一个个点 chip 点出来的）文字变成「显示所有数据源」，再点恢复全部。文字统一由 `refreshSources() → updateHideAllSourcesAction()` 刷新，不要记"上次点了什么"；没有数据时该动作禁用。
-  - **重置所有筛选**：清掉筛选面板的时间 / 航迹点长度 / 空间套索（含套索状态与本状态）、地图单独显示（`m_isoKey`）、管理系统的可见集合与高亮、管理系统自己的查询条件（来源/航司/机型/批次/搜索/点数）与分页，**并把被隐藏的数据源恢复显示**（用户明确要求"画面原封不动显示所有数据"），最后 `applyDisplay()`。管理面板里原有的「清空地图」「重置筛选」保留，只作用它自己那份状态。
+  - **重置所有筛选**：批量阶段屏蔽中间信号，先清空间套索与管理系统可见集合，再复位筛选数值条件；清掉时间 / 航迹点长度 / 空间套索（含套索状态与本状态）、地图单独显示（`m_isoKey`）、管理系统的可见集合与高亮、管理系统自己的查询条件（来源/航司/机型/批次/搜索/点数）与分页，**并把被隐藏的数据源恢复显示**（用户明确要求"画面原封不动显示所有数据"），最后只调用一次 `applyDisplay()`。管理面板里原有的「清空地图」「重置筛选」保留，只作用它自己那份状态。
   - **清空所有点迹显示**：右键航迹「显示所有对应点迹」选过的集合（`m_dotKeys`、`m_overviewDotKeys`、`m_haveOverviewDots`）一次清空，地图上不再画任何航迹点迹。
 - **批量数据管理**（管理面板入口按钮 → QDialog，每次重建列表）：
   - 每行左侧有**圆圈多选**（`#batchSel`，选中集合 `QSet<qint64>` 在列表重建时按存活批次裁剪保留），底部「删除选中（N）」一次确认后逐个删；
   - 每行有**重命名**按钮（`ui::prompt`，留空恢复文件名），只改显示名，`file_name` 仍是批次 / 航迹 key 的唯一标识；
   - 底部还有「删除全部数据」（红色危险按钮）：`ManageState::deleteAllData` → `trackdb::deleteAllBatches` 清空 `saved_tracks` + `batches`，同时清内存航迹、可见集合、撤销栈、高亮；已打开的点迹三维窗口保持现状（它们的数据不归数据库管）。
 - **schema v5**：`batches.display_name TEXT`（迁移只加列）。`BatchInfo::label()` = 显示名或文件名；`trackdb::batchDisplayNames()` 按 `来源::文件名` 提供映射给状态栏 chip（`MainWindow::sourceLabel`，启动与 `ManagePanel::batchLabelsChanged` 时刷新）；管理系统批次下拉、点云航迹选择器、批量管理列表都用显示名；`query()` 的搜索同时匹配显示名与原文件名，按文件名列排序用 `COALESCE(NULLIF(b.display_name,''), b.file_name)`。
-- 自检：`--dbtest` 覆盖 v5 迁移、重命名（只改显示名 / 搜索双匹配 / 清空恢复）与「删除全部数据」后库为空；`--tracktest` 覆盖三个视图菜单动作（文件菜单无「清空航迹」、隐藏→显示→手动全隐藏时文字切换、重置后 3522 条全显示、取消全部点迹）。
+- 自检：`--dbtest` 覆盖 v5 迁移、重命名（只改显示名 / 搜索双匹配 / 清空恢复）与「删除全部数据」后库为空；`--tracktest` 覆盖三个视图菜单动作（文件菜单无「清空航迹」、隐藏→显示→手动全隐藏时文字切换、重置筛选、取消全部点迹）。按样本档案分别校验原样本（ADS-B / 雷达平滑 / 雷达原始量测：2900 / 311 / 311 条）与仓库 `data/` 样本（2070 / 84 / 84 条，共 2238 条）的固定基数预期；未匹配样本只跑通用回归，结果为 `RESULT SKIP`、退出码 2。只有 `RESULT OK` 算验收通过。
+- **诊断面板只在可见时计算**：数据、站址、点迹变化通过 `invalidate()` 标记过期；面板可见时用 0 ms 单次定时器合并计算，隐藏时不直接执行全量诊断。同一点迹数据源及内容版本不变时，重开面板不重算。沙盒灰显决策按 `Track::key` 缓存，航迹增删后重映射；「重置所有筛选」通过诊断面板统一关闭灰显并保留门限。
+- **航迹分析窗口**：三个航迹下拉框共用按 `TrackStore::version()` 填充的模型，版本不变不重建；时序图控件复用，未勾选的序列和残差按需计算。
 
 ### 航迹颜色（按数据源文件独立设置）
 
 - **颜色粒度是「数据源文件」**（`来源::文件名`），不是「数据源类别」：同一类别下可以有很多导入文件，各自颜色互不影响。设置面板里原来的「线条颜色」三元组（按 ADS-B / Radar / RadarRaw **整体覆盖**文件色）已删除，`TrackLayer` 的 `m_sourceColor` / `setSourceColorOverride` 一并移除，颜色只认 `m_fileColor[key]`（导入时框选或右键改过的）> `TrackStore::fileColor()`。
 - **地图右键某条航迹 →「设置颜色（本条及该数据源）…」**（`MainWindow::setTrackColor` → `applyTrackColor`）：取当前文件色作默认，选中后写入 `TrackStore::m_fileColors`（持久化 `display.file_line_color` + `display.custom_file_color`）并 `layer->setFileColorOverride`，**该文件（数据源）的全部航迹一起变色**，地图线、点迹颜色、状态栏数据源 chip、管理系统来源圆点同步更新。
-- **点迹三维窗口实时联动**：窗口的 `m_colorProvider` 读的就是 `TrackStore::fileColor()`；改色后主窗口对每个已打开窗口调 `Point3dWindow::refreshOverlayColors()`（内部走 `reloadOverlaysFromKeys`），叠加航迹立刻换成新颜色。不要再另存一套颜色，也不要在窗口里单独调色。
+- **点迹三维窗口实时联动**：窗口的 `m_colorProvider` 读的就是 `TrackStore::fileColor()`；改色后只按航迹键在内存中原位更新 `TrackOverlay` 颜色和侧栏列表图标，然后请求重绘，不查数据库、不重建叠加几何。不要再另存一套颜色，也不要在窗口里单独调色。
 - 旧库里的 `display.line_color.*` 键可以留着，但已不再生效。
 
 ### 空间套索顶点大小
@@ -155,6 +157,8 @@ Win7 老驱动会回退到 ANGLE（D3D11/D3D9）或软件渲染（opengl32sw）�
 - 顶点和片元着色器共用的 uniform 在 ANGLE 下精度会不一致导致链接失败：片元要用的值经 varying 传过去。
 - 宽线不能用 `glLineWidth`（ANGLE 和很多 Linux 核心模式驱动只支持 1px），在顶点着色器里按屏幕像素展开成四边形（见 `tracklayer.cpp`）。
 - 只通过 `QOpenGLFunctions` 调用 GL 函数。
+- **地图静态几何按数据源文件分组缓存**（`来源::文件名`）：颜色、点径、线宽只改绘制参数，不重建几何；切换雷达点列只重建受影响的雷达组。时间按 1024 ms 块及块号分量编码，满足 GLSL ES 1.00 最低 highp 精度。
+- VBO 上传失败时回滚该组、不发布该组批次，并跳过该组绘制与拾取；状态栏常驻显示暂停提示，按 F5 或输入变化后重试。故障注入接口仅在 `RADARVIEW_WITH_SELFTEST` 下存在。
 
 ### 部署
 
@@ -168,13 +172,33 @@ Win7 老驱动会回退到 ANGLE（D3D11/D3D9）或软件渲染（opengl32sw）�
 
 ### 每次改动后的验证
 
-1. `bash scripts/build_win7.sh`：用 7.3 重编、部署到 `build/win7/release` 并跑 `--selftest`，必须 `RESULT OK`。
-2. 在 `build/win7/release` 下分别用默认、`QT_OPENGL=angle`、`QT_OPENGL=software`、`QT_OPENGL=angle QT_ANGLE_PLATFORM=d3d9` 跑 `./RadarView.exe --selftest`，都要 `RESULT OK` 且 GL 错误数为 0。
-3. 航迹/回放自检（同样四种渲染模式）：`./RadarView.exe --tracktest "D:/Desktop/RadarView_BiuldByTauri/2026-04-27 09-30-00.csv" "D:/Desktop/RadarView_BiuldByTauri/track_20251210175946.mat"`，看 `tracktest.log`。纯解析自检用 `--parsetest <csv> <mat>`，看 `parsetest.log`。
+1. 默认执行 `TILE_SRC=/h/RadarAgent/front/tiles bash scripts/build_win7.sh`，用 7.3 重编，将程序和 `basemap_amap_z0-z6.mbtiles` 部署到 `build/win7/release` 包中并跑 `--selftest`。编译、部署须成功，自检按第 2 条验收。
+2. 在 `build/win7/release` 下分别用默认、`QT_OPENGL=angle`、`QT_OPENGL=software`、`QT_OPENGL=angle QT_ANGLE_PLATFORM=d3d9` 直接执行 `./RadarView.exe --selftest`。每次都须正常显示窗口，运行后核对当次 `selftest.log`。
+   - 瓦片源可用时，四种后端均须全部 PASS，日志须为 `RESULT OK` 且 `glErrors=0`。
+   - 仅当机器确实无法取得瓦片（如涉密目标机）且确认 `build/win7/release/tiles/` 为空时，允许 `FAIL 已加载瓦片：` 和 `FAIL 拉近后绘制层级 N（瓦片最大 -1，期望 ≥ -1）`（N 为实际层级）。其余断言须全部 PASS，且 `glErrors=0`。验收报告必须注明“使用了空瓦片构建”。
+   - 禁止隐藏窗口跑自检（如 `Start-Process -WindowStyle Hidden`）。隐藏窗口时 GL 无实际绘制，可出现 `FAIL 套索：叠加层画出 0 个顶点` 或 `FAIL 地图上画出距离圆 0 个`。隐藏运行的结果无效，须正常显示窗口重跑，这两项均须 PASS。
+3. 航迹/回放自检（同样四种渲染模式）：用实际数据路径执行 `./RadarView.exe --tracktest "<adsb.csv>" "<track_*.mat>"`，看 `tracktest.log`。纯解析自检用 `--parsetest <csv> <mat>`，看 `parsetest.log`。
 4. 点迹可视化自检：`./RadarView.exe --pointtest "<detPoint 目录或文件>" --track "<track_*.mat>"`、`./RadarView.exe --dbtest`（数据库 v2→v6 迁移与重导补列）与 `./RadarView.exe --statecheck`（状态持久化与旧目录迁移），均须 `RESULT OK`，分别看 `pointtest.log` / `dbtest.log` / `statecheck.log`。
-5. `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check_win7_compat.ps1`：检查所有 exe/dll 的导入表，必须全部 `[OK]`。
-6. Linux（有 CentOS/RHEL 7 环境时）：`bash scripts/build_linux.sh`，会编译、部署、跑 `--selftest`，并检查产物不依赖高于 GLIBC_2.17 / GLIBCXX_3.4.19 的符号。软件渲染用 `LIBGL_ALWAYS_SOFTWARE=1` 再跑一遍。
-7. 最终确认需在 Win7 SP1 x64 虚拟机和 CentOS/RHEL 7.6 虚拟机里分别运行整包。
+5. 涉及 UI 交互、刷新链路或渲染路径的改动，合并前在 `build/win7/release` 下用默认 OpenGL 执行一次 `./RadarView.exe --perftest <track.mat> <detPointDir> [adsb.csv]`（CSV 可省略）。查看 `perftest.log`：每个场景一行 `PERF <场景> sync=<ms> total=<ms>`，末尾有汇总表。用相同数据逐项对比同步耗时（sync）和总耗时（total）。
+
+   修复前基线（2026-11-30，`ed81337`）：默认 OpenGL，2154 条航迹、60 帧点迹、14812 点。优化后数据为 2026-11-30、`ed66b6e`、默认 OpenGL 三次中位数。
+
+   | 场景 | 修复前 sync / total (ms) | 优化后 sync / total (ms) |
+   |---|---|---|
+   | `diag.open_panel` | 28250 / 28938 | 15 / 274 |
+   | `analysis.first_open` | 3552 / 3728 | 1783 / 1903 |
+   | `analysis.reopen` | 434 / 524 | 1 / 48 |
+   | `point3d.continuity_recompute` | 289 / 396 | 0 / 26 |
+   | `filters.reset_all` | 73 / 115 | 40 / 70 |
+   | `color.apply_track_color` | — | 14 / 74 |
+   | `radar_mode.associated` | — | 0 / 30 |
+   | `ppi.toggle_off` | — | 0 / 13 |
+
+   单次 perftest 的 total 约有 ±80 ms 波动，性能对比以三次中位数为准；新改动若使任一场景中位数明显超过「优化后」列，需说明原因。
+
+6. `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check_win7_compat.ps1`：检查所有 exe/dll 的导入表，必须全部 `[OK]`。
+7. Linux（有 CentOS/RHEL 7 环境时）：`bash scripts/build_linux.sh`，会编译、部署、跑 `--selftest`，并检查产物不依赖高于 GLIBC_2.17 / GLIBCXX_3.4.19 的符号。软件渲染用 `LIBGL_ALWAYS_SOFTWARE=1` 再跑一遍。
+8. 最终确认需在 Win7 SP1 x64 虚拟机和 CentOS/RHEL 7.6 虚拟机里分别运行整包。需要真机确认、本机无法验证的项目包括：Win7 SP1 老驱动与 RHEL 7.6 llvmpipe 上块边界 ±1 ms 显示、真实显存耗尽与 GL 上下文丢失后的恢复、真实线程创建失败。
 
 ### Git 提交与推送（已获用户长期授权）
 
@@ -192,5 +216,5 @@ Win7 老驱动会回退到 ANGLE（D3D11/D3D9）或软件渲染（opengl32sw）�
 - Git Bash 里 PATH 必须写 `/d/...` 形式，`D:/...` 中的冒号会把 PATH 拆坏。
 - 重编前先 `taskkill //IM RadarView.exe //F`，否则 exe 被占用无法覆盖。
 - `check_win7_compat.ps1` 要保存为 UTF-8 带 BOM，否则 Windows PowerShell 5 会按 GBK 读坏中文。
-- 瓦片来自 `D:/Desktop/RadarView_BiuldByTauri/src-tauri`，两个构建脚本都会拷到 `tiles/`。
+- 瓦片来自 `H:/RadarAgent/front/tiles`（构建时 `TILE_SRC=/h/RadarAgent/front/tiles`），两个构建脚本都会拷到 `tiles/`。
 - 这台 Win11 上目前没有可用的 Linux 环境（Docker 引擎未运行、没有 WSL 发行版），Linux 构建只能在 CentOS 7 虚拟机或目标机上做。

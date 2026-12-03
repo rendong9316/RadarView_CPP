@@ -22,6 +22,7 @@ class QTimer;
 
 class Point3dAdvancedPanel;
 class Point3dCanvas;
+class Point3dContinuityJob;
 class Point3dImportJob;
 class Point3dSidePanel;
 
@@ -45,11 +46,20 @@ public:
     int currentFrame() const;
     int frameCount() const { return m_data.frames.size(); }
     int frameHoldMs() const;           // 当前帧应停留的真实毫秒（自检用）
+    // 可选「同步主时钟」锁（默认关闭，不破坏窗口原有独立回放）
+    bool isSyncMasterClock() const { return m_syncMasterClock; }
+    void setSyncMasterClock(bool on);
+    void syncToMasterTime(qint64 masterTimeMs);
 
     // 航迹颜色提供者：与主窗口地图上的文件颜色保持一致
     void setTrackColorProvider(const std::function<QColor(TrackSource, const QString &)> &provider);
-    // 数据源颜色在右键菜单里改了：按新的文件颜色重载叠加航迹（保持地图 ↔ 点迹窗口实时一致）
+    // 按当前文件色更新已加载的叠加航迹并请求重绘。
     void refreshOverlayColors();
+#ifdef RADARVIEW_WITH_SELFTEST
+    int overlayDbLoads() const { return m_overlayDbLoads; }
+    int overlayGeometryBuilds() const { return m_overlayGeometryBuilds; }
+    void failNextContinuityStartForTest() { m_failNextContinuityStart = true; }
+#endif
     // 从数据库选择航迹（按 BatchNo 与主窗口联动）
     void chooseTracksFromDb();
 
@@ -59,9 +69,11 @@ public:
 
     Point3dCanvas *canvas() const { return m_canvas; }
     const Point3dDataset *dataset() const { return &m_data; }
+    quint64 datasetRevision() const { return m_datasetRevision; }
     qint64 minTime() const { return m_data.minTime; }
     qint64 maxTime() const { return m_data.maxTime; }
     bool isLoading() const { return m_job != nullptr; }
+    bool isRecomputingContinuity() const { return m_continuityJob || m_continuityPending; }
     void cancelImport();
     void loadDetectionFiles(const QStringList &paths);
     QStringList importedFiles() const { return m_files; }
@@ -74,6 +86,9 @@ public:
     bool regionAppliedForView(Point3dViewMode mode) const;
     // 自检/脚本用：设置当前视图的区域并按需应用
     bool setRegionForCurrentView(const Point3dRegion &r, bool apply);
+    // 诊断面板一键缩放：把当前视图缩放到指定局部 (R, V, Az, Frame) 盒并切到末端帧
+    void focusLocalBox(double rMin, double rMax, double vMin, double vMax,
+                       double azMin, double azMax, int frameStart, int frameEnd);
     void setViewMode(Point3dViewMode mode);   // 同步工具栏下拉（会触发视图切换逻辑）
 
     // 地图联动：地图单独显示 / 管理面板筛选出的航迹 → 本窗口里有对应叠加航迹就单独显示它们；
@@ -82,13 +97,17 @@ public:
     // 地图悬停某条航迹 → 本窗口里对应的叠加航迹同时高亮；batchNo < 0 清除
     void setLinkedHighlight(int batchNo, qint64 t0, qint64 t1);
     QSet<int> isolatedBatches() const;
+    void clearIsolation();
     void setCurrentFrame(int index);
 
 signals:
+    void continuityRecomputed();
     void closed();
     void dataChanged();
     void trackFocusChanged(int batchNo, TrackSource source, qint64 t0, qint64 t1);
     void trackActivated(int batchNo, TrackSource source, qint64 t0, qint64 t1);
+    void isolationCleared();
+    void frameTimeActivated(qint64 timeMs);   // 开启「同步主时钟」且用户手动切帧时发出
 
 protected:
     void closeEvent(QCloseEvent *e) override;
@@ -98,6 +117,8 @@ private:
     void setSidePanelPage(int page, bool show);   // 0=设置 1=高级
     void syncViewMenuChecks(Point3dViewMode mode);
     void recomputeContinuityNow(const ContinuityConfig &cfg);
+    void startPendingContinuity();
+    void cancelContinuity();
     void importDetections();
     void onImportDone();
     void exportCanvasImage();
@@ -110,7 +131,11 @@ private:
     void syncPlaybackUi();               // 把当前帧同步到进度条/时间标签
     void updatePlaybackUi();             // 播放/暂停按钮文字
     void reloadOverlaysFromKeys();
+    void autoLoadMatchingTracks();
     void applyLinkedSelection();
+    void toggleTrackHighlight(int batchNo, TrackSource source, qint64 t0, qint64 t1);
+    void toggleTrackIsolation(int batchNo, TrackSource source, qint64 t0, qint64 t1);
+    void updateBackAllButton();
     void startPendingLoad();
 
     Point3dCanvas *m_canvas = nullptr;
@@ -120,6 +145,7 @@ private:
     Point3dAdvancedPanel *m_sideAdvanced = nullptr;
     QPushButton *m_settingsBtn = nullptr;   // 顶部「设置」按钮：切换设置侧栏
     QPushButton *m_advancedBtn = nullptr;   // 顶部「高级」按钮：切换高级参数侧栏
+    QPushButton *m_backAllBtn = nullptr;    // 顶部「返回全部」按钮：仅在单独显示时出现
     QAction *m_viewActions[3] = { nullptr, nullptr, nullptr };
     QAction *m_importAction = nullptr;   // 文件 → 导入点迹（导入中禁用）
     QWidget *m_statusBar = nullptr;
@@ -130,6 +156,7 @@ private:
     QPushButton *m_playBtn = nullptr;
     QSlider *m_seekSlider = nullptr;
     QComboBox *m_speedCombo = nullptr;
+    QPushButton *m_syncClockBtn = nullptr;
     QLabel *m_timeLabel = nullptr;
     QTimer *m_playTimer = nullptr;
     QElapsedTimer m_frameClock;          // 当前帧已经显示的真实时长
@@ -137,12 +164,29 @@ private:
     bool m_playing = false;
     bool m_resumeAfterSeek = false;
     bool m_syncing = false;
+    bool m_syncMasterClock = false;
+    bool m_applyingMasterTime = false;
 
     Point3dDataset m_data;
+    Point3dContinuityJob *m_continuityJob = nullptr;
+    ContinuityConfig m_continuityConfig;
+    quint64 m_continuityVersion = 0;
+    quint64 m_continuityDataRevision = 0;
+    bool m_continuityPending = false;    // 最新请求尚未成功回填，导入中断重算时保留
+    bool m_continuityStartFailed = false;
+#ifdef RADARVIEW_WITH_SELFTEST
+    int m_overlayDbLoads = 0;
+    int m_overlayGeometryBuilds = 0;
+    bool m_failNextContinuityStart = false;
+#endif
+    quint64 m_datasetRevision = 0;
     Point3dImportJob *m_job = nullptr;
     QStringList m_pendingFiles;
     QStringList m_files;
-    QStringList m_trackKeys;             // 已选航迹的 Track::key()（从数据库选择）
+    QStringList m_trackKeys;             // 已选航迹的 Track::key()（自动匹配或从数据库选择）
+    QSet<QString> m_hiddenTrackKeys;     // 侧栏列表中取消勾选的航迹键
+    bool m_manualTracksChosen = false;   // 用户手动在「从库选择…」确认过，不再自动覆盖
+    int m_pinnedBatch = -1;              // 单击高亮锁定的批号（-1 = 未锁定）
     int m_skippedTracks = 0;             // 与点迹时间窗对不上、被忽略的航迹条数（一致性校验结果）
     QVector<LinkedTrackRef> m_linkedSelection;   // 地图当前的选中/筛选（重载数据后重新套用）
     std::function<QColor(TrackSource, const QString &)> m_colorProvider;

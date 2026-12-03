@@ -24,6 +24,7 @@
 #include "point3dparsers.h"
 #include "point3dcanvas.h"
 #include "point3dwindow.h"
+#include "point3dadvancedpanel.h"
 
 #include <QAction>
 #include <QApplication>
@@ -41,6 +42,7 @@
 #include <QJsonObject>
 #include <QLabel>
 #include <QLineEdit>
+#include <QListWidget>
 #include <QLocale>
 #include <QMenu>
 #include <QMenuBar>
@@ -239,6 +241,58 @@ int runPointTest(const QString &input, const QString &trackFile)
                   QStringLiteral("航迹可转换为点云叠加数据"));
             check(overlayRaw > 0,
                   QStringLiteral("同一 MAT 的关联点列（assc）也可叠加（%1 点）").arg(overlayRaw));
+
+            if (!data.tracks.isEmpty()) {
+                const TrackOverlay &sample = data.tracks.first();
+                const QString batchFile = sample.fileName;
+                QString dbError;
+                check(trackdb::open(&dbError), QStringLiteral("打开改色测试库 %1").arg(dbError));
+                DbSaveJob save(batchFile, sample.source, tracks);
+                save.start();
+                save.wait();
+                check(save.ok(), QStringLiteral("改色测试航迹已写入临时库"));
+                const QString key = sample.id + QStringLiteral("::") + trackSourceName(sample.source)
+                                  + QStringLiteral("::") + batchFile;
+                QJsonObject session;
+                session.insert(QStringLiteral("files"), QJsonArray::fromStringList(files));
+                session.insert(QStringLiteral("tracks"), QJsonArray{key});
+                const QVariant minLength = app::settings().value(QStringLiteral("point3d.min_track_length"), 4);
+                app::setValue(QStringLiteral("point3d.min_track_length"), 1);
+                QColor color(Qt::blue);
+                Point3dWindow first, second;
+                for (auto *w : {&first, &second}) {
+                    w->setTrackColorProvider([&color](TrackSource, const QString &) { return color; });
+                    w->restoreSession(session);
+                }
+                clock.restart();
+                while ((first.isLoading() || second.isLoading()) && clock.elapsed() < 60000)
+                    QApplication::processEvents(QEventLoop::AllEvents, 10);
+                color = QColor(Qt::yellow);
+                for (auto *w : {&first, &second}) {
+                    const QVector<TrackOverlay> before = w->dataset()->tracks;
+                    const int reads = w->overlayDbLoads();
+                    const int builds = w->overlayGeometryBuilds();
+                    auto *list = w->findChild<QListWidget *>(QStringLiteral("point3dTrackList"));
+                    QListWidgetItem *row = list ? list->item(0) : nullptr;
+                    w->refreshOverlayColors();
+                    check(row && list->item(0) == row && row->data(Qt::UserRole).toString() == key
+                              && row->icon().pixmap(10, 10).toImage().pixelColor(5, 5) == color,
+                          QStringLiteral("侧栏原航迹行的图标中心像素等于新色"));
+                    const auto &after = w->canvas()->dataset()->tracks;
+                    const int readDelta = w->overlayDbLoads() - reads;
+                    const int buildDelta = w->overlayGeometryBuilds() - builds;
+                    check(reads == 1 && builds == 1 && readDelta == 0 && buildDelta == 0,
+                          QStringLiteral("改色前查库/重建 %1/%2，改色增加 %3/%4")
+                              .arg(reads).arg(builds).arg(readDelta).arg(buildDelta));
+                    check(before.size() == 1 && after.size() == 1 && before.first().color == Qt::blue
+                              && after.first().color == color
+                              && before.first().points.isSharedWith(after.first().points)
+                              && before.first().rawPoints.isSharedWith(after.first().rawPoints),
+                          QStringLiteral("画布读到新航迹色，平滑和关联点列均复用原数据"));
+                }
+                app::setValue(QStringLiteral("point3d.min_track_length"), minLength);
+                trackdb::close();
+            }
 
             // 时间窗完全对不上的航迹：不能被硬贴到首/末帧画成假航迹
             Track farTrack;
@@ -576,6 +630,94 @@ int runPointTest(const QString &input, const QString &trackFile)
     }
 
     // ---- 窗口后台导入（走真实导入线程）----
+    if (!files.isEmpty()) {
+        Point3dWindow w;
+        w.loadDetectionFiles(files.mid(0, 60));
+        QElapsedTimer wait;
+        wait.start();
+        while (w.isLoading() && wait.elapsed() < 60000)
+            QApplication::processEvents(QEventLoop::AllEvents, 10);
+        check(w.frameCount() == qMin(60, files.size()), QStringLiteral("连续性重算载入 %1 帧").arg(w.frameCount()));
+        auto *panel = w.findChild<Point3dAdvancedPanel *>();
+        ContinuityConfig cfg = panel->continuityConfig();
+        int applied = 0;
+        QObject::connect(&w, &Point3dWindow::continuityRecomputed, &w, [&applied]() { ++applied; });
+        auto busy = [&w]() {
+            for (auto *label : w.findChildren<QLabel *>())
+                if (label->text().contains(QStringLiteral("重算中…")))
+                    return true;
+            return false;
+        };
+        // 直接走防抖计时器到期时的信号，计时不含 400ms 的输入等待。
+        wait.restart();
+        panel->continuityConfigChanged(cfg);
+        const qint64 launchMs = wait.elapsed();
+        check(launchMs < 100 && w.isRecomputingContinuity() && busy(),
+              QStringLiteral("重算立即返回且状态可查询（%1 ms）").arg(launchMs));
+        QVector<DetPointFrame> expected = w.dataset()->frames;
+        for (int i = 1; i <= 3; ++i) {
+            cfg.frameGap = i;
+            cfg.rangeScale = 10.0 * i;
+            panel->continuityConfigChanged(cfg);
+        }
+        computeContinuity(expected, cfg);
+        wait.restart();
+        while (w.isRecomputingContinuity() && wait.elapsed() < 60000)
+            QApplication::processEvents(QEventLoop::AllEvents, 10);
+        bool same = !busy();
+        for (int i = 0; i < expected.size(); ++i) {
+            const auto &a = expected.at(i).continuity;
+            const auto &b = w.dataset()->frames.at(i).continuity;
+            same = same && a.size() == b.size();
+            for (int j = 0; same && j < a.size(); ++j)
+                same = qAbs(a.at(j) - b.at(j)) <= 1e-4f;
+        }
+        check(same && applied == 1,
+              QStringLiteral("连续三次调参后只回填最后一轮，所有点评分与同步结果一致（回填 %1 次）").arg(applied));
+        // 导入未替换数据时，重启被中断的最新请求，逐帧核对评分。
+        for (bool cancel : {true, false}) {
+            cfg.rangeScale += 77;
+            panel->continuityConfigChanged(cfg);
+            w.loadDetectionFiles(cancel ? files : QStringList{QStringLiteral("missing-pointtest.mat")});
+            if (cancel)
+                w.cancelImport();
+            else {
+                cfg.azimuthScale += 13;
+                panel->continuityConfigChanged(cfg);
+            }
+            computeContinuity(expected, cfg);
+            const int previous = applied;
+            wait.restart();
+            while ((w.isLoading() || w.isRecomputingContinuity()) && wait.elapsed() < 60000)
+                QApplication::processEvents(QEventLoop::AllEvents, 10);
+            bool restored = w.frameCount() == expected.size() && applied == previous + 1;
+            for (int i = 0; restored && i < expected.size(); ++i)
+                restored = expected.at(i).continuity == w.dataset()->frames.at(i).continuity;
+            check(restored, cancel ? QStringLiteral("取消导入后在原数据上按最新参数回填一次")
+                                   : QStringLiteral("导入失败后按导入期间更新的参数回填一次"));
+        }
+        w.failNextContinuityStartForTest();
+        panel->continuityConfigChanged(cfg);
+        bool reported = false;
+        for (auto *label : w.findChildren<QLabel *>())
+            reported |= label->text().contains(QStringLiteral("重算线程启动失败"));
+        check(reported && !w.isRecomputingContinuity(), QStringLiteral("线程启动失败后回到空闲并显示失败原因"));
+        const int beforeRetry = applied;
+        panel->continuityConfigChanged(cfg);
+        wait.restart();
+        while (w.isRecomputingContinuity() && wait.elapsed() < 60000)
+            QApplication::processEvents(QEventLoop::AllEvents, 10);
+        check(applied == beforeRetry + 1, QStringLiteral("同一参数可在启动失败后重试"));
+        const int beforeReplace = applied;
+        panel->continuityConfigChanged(cfg);
+        w.loadDetectionFiles(files.mid(0, 1));
+        wait.restart();
+        while ((w.isLoading() || w.isRecomputingContinuity()) && wait.elapsed() < 60000)
+            QApplication::processEvents(QEventLoop::AllEvents, 10);
+        check(w.frameCount() == 1 && applied == beforeReplace, QStringLiteral("换数据时丢弃旧连续性结果"));
+        panel->continuityConfigChanged(cfg);
+    }
+
     if (files.size() >= 1) {
         Point3dWindow *w = new Point3dWindow(nullptr);
         w->show();
@@ -736,6 +878,32 @@ int runPointTest(const QString &input, const QString &trackFile)
         wa->close();
         wb->close();
         QApplication::processEvents();
+    }
+
+    if (!files.isEmpty()) {
+        std::unique_ptr<MainWindow> owner(new MainWindow);
+        owner->showPoint3dWindow();
+        owner->showPoint3dWindow();
+        const auto windows = owner->point3dWindows();
+        QPointer<Point3dWindow> scoring = windows.first(), importing = windows.last();
+        scoring->loadDetectionFiles(files);
+        clock.restart();
+        while (scoring->isLoading() && clock.elapsed() < 60000)
+            QApplication::processEvents(QEventLoop::AllEvents, 10);
+        scoring->findChild<Point3dAdvancedPanel *>()->continuityConfigChanged(ContinuityConfig());
+        importing->loadDetectionFiles(files);
+        const bool active = scoring->isRecomputingContinuity() && importing->isLoading();
+        QList<QPointer<QThread>> workers;
+        for (auto *window : windows)
+            for (auto *thread : window->findChildren<QThread *>())
+                workers.append(thread);
+        owner.reset();
+        bool stopped = true;
+        for (const auto &thread : workers)
+            stopped = stopped && (!thread || !thread->isRunning());
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+        check(active && stopped && !scoring && !importing,
+              QStringLiteral("直接析构主窗口时两个窗口的重算与导入线程已停止，点迹窗口已释放"));
     }
 
     out << (failures == 0 ? QStringLiteral("RESULT OK")

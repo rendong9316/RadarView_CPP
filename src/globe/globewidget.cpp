@@ -1,5 +1,7 @@
 #include "globewidget.h"
+#include "geocalc.h"
 #include "globeoverlay.h"
+#include "radarsite.h"
 #include "maptools.h"
 #include "netmap.h"
 #include "spatiallasso.h"
@@ -8,6 +10,7 @@
 #include <QContextMenuEvent>
 #include <QMouseEvent>
 #include <QOpenGLContext>
+#include <QShortcut>
 #include <QToolTip>
 #include <QWheelEvent>
 #include <QtMath>
@@ -24,6 +27,11 @@ GlobeWidget::GlobeWidget(QWidget *parent)
     : QOpenGLWidget(parent),
       m_drawCtrl(&m_camera, this)
 {
+    QShortcut *refresh = new QShortcut(QKeySequence(Qt::Key_F5), this);
+    connect(refresh, &QShortcut::activated, this, [this]() {
+        m_trackLayer.retryFailedUploads();
+        update();
+    });
     setMouseTracking(true);
     setMinimumSize(200, 200);
     m_fpsClock.start();
@@ -264,12 +272,159 @@ void GlobeWidget::lookAt(double lonDeg, double latDeg, double altKm)
     emit cameraChanged();
 }
 
+void GlobeWidget::fitGeoBounds(double minLon, double maxLon, double minLat, double maxLat)
+{
+    if (!std::isfinite(minLon) || !std::isfinite(maxLon)
+            || !std::isfinite(minLat) || !std::isfinite(maxLat))
+        return;
+    const double cLon = 0.5 * (minLon + maxLon);
+    const double cLat = 0.5 * (minLat + maxLat);
+    const double spanKm = geocalc::vincentyKm(minLat, minLon, maxLat, maxLon);
+    const double aspect = height() > 0 ? qMax(0.5, double(width()) / double(height())) : 1.5;
+    const double halfFovTan = std::tan(qDegreesToRadians(double(GlobeCamera::kFovDeg) * 0.5));
+    const double needed = spanKm > 1e-3 ? (0.5 * spanKm / qMax(0.1, halfFovTan * qMin(1.0, aspect))) * 1.45 : 30.0;
+    lookAt(cLon, cLat, qBound(8.0, needed, 8000.0));
+}
+
+void GlobeWidget::setFocusPoint(double lonDeg, double latDeg, const QString &label)
+{
+    m_focusValid = std::isfinite(lonDeg) && std::isfinite(latDeg);
+    m_focusLon = lonDeg;
+    m_focusLat = latDeg;
+    m_focusLabel = label;
+    syncOverlayContext();
+    update();
+}
+
+void GlobeWidget::clearFocusPoint()
+{
+    if (!m_focusValid)
+        return;
+    m_focusValid = false;
+    m_focusLabel.clear();
+    syncOverlayContext();
+    update();
+}
+
+void GlobeWidget::setFilterOverlay(const GlobeOverlay::FilterOverlayState &st)
+{
+    m_filterOverlay = st;
+    syncOverlayContext();
+    update();
+}
+
+void GlobeWidget::setCompareLinks(const QVector<trackanalysis::TrackDiffSample> &samples, int maxErrIdx, bool visible)
+{
+    m_compareSamples = samples;
+    m_compareMaxIdx = maxErrIdx;
+    m_compareLinksVisible = visible && !m_compareSamples.isEmpty();
+    syncOverlayContext();
+    update();
+}
+
+void GlobeWidget::setGateAutopsyOverlay(const trackdiag::GateAutopsyResult &res, bool visible)
+{
+    m_gateAutopsy = res;
+    m_gateAutopsyVisible = visible && !m_gateAutopsy.frames.isEmpty();
+    syncOverlayContext();
+    update();
+}
+
+void GlobeWidget::setFragmentBridgeOverlay(int idxA, int idxB, bool visible)
+{
+    m_fragmentIdxA = idxA;
+    m_fragmentIdxB = idxB;
+    m_fragmentBridgeVisible = visible && idxA >= 0 && idxB >= 0;
+    syncOverlayContext();
+    update();
+}
+
+void GlobeWidget::setOrphanClusterOverlay(const trackdiag::OrphanDetCluster &cluster,
+                                          const Point3dDataset *detData, bool visible)
+{
+    m_orphanPoints.clear();
+    m_orphanClusterId = cluster.clusterId;
+    m_orphanPointCount = cluster.pointCount;
+    m_orphanMeanSnr = cluster.meanSnr;
+    auto toKm = [](double r) -> double {
+        return r > 20000.0 ? (r / 1000.0) : r;
+    };
+    if (visible) {
+        if (detData && !cluster.framePointIndices.isEmpty()) {
+            m_orphanPoints.reserve(cluster.framePointIndices.size());
+            for (const QPair<int, int> &fp : cluster.framePointIndices) {
+                if (fp.first < 0 || fp.first >= detData->frames.size())
+                    continue;
+                const DetPointFrame &df = detData->frames.at(fp.first);
+                if (fp.second < 0 || fp.second >= df.points.size())
+                    continue;
+                const DetPointItem &dp = df.points.at(fp.second);
+                m_orphanPoints.append(GlobeOverlay::DiagOrphanPoint(
+                    toKm(double(dp.range)), double(dp.az), dp.snr, int(std::lround(df.frameId))));
+            }
+        }
+        if (m_orphanPoints.isEmpty() && std::isfinite(cluster.meanRange) && std::isfinite(cluster.meanAz)
+                && cluster.meanRange > 0.0f) {
+            m_orphanPoints.append(GlobeOverlay::DiagOrphanPoint(
+                toKm(double(cluster.meanRange)), double(cluster.meanAz), cluster.meanSnr, cluster.frameStart));
+        }
+    }
+    m_orphanClusterVisible = visible && !m_orphanPoints.isEmpty();
+    syncOverlayContext();
+    update();
+}
+
+void GlobeWidget::clearDiagnosticsOverlay()
+{
+    m_gateAutopsy = trackdiag::GateAutopsyResult();
+    m_gateAutopsyVisible = false;
+    m_fragmentIdxA = -1;
+    m_fragmentIdxB = -1;
+    m_fragmentBridgeVisible = false;
+    m_orphanPoints.clear();
+    m_orphanClusterVisible = false;
+    syncOverlayContext();
+    update();
+}
+
+int GlobeWidget::filterOverlayItemsDrawn() const
+{
+    return m_overlay ? m_overlay->filterOverlayItemsDrawn() : 0;
+}
+
+int GlobeWidget::compareLinksDrawn() const
+{
+    return m_overlay ? m_overlay->compareLinksDrawn() : 0;
+}
+
+int GlobeWidget::diagnosticsItemsDrawn() const
+{
+    return m_overlay ? m_overlay->diagnosticsItemsDrawn() : 0;
+}
+
 void GlobeWidget::setTrackStore(const TrackStore *store)
 {
     m_trackStore = store;
     m_trackLayer.setStore(store);
     syncOverlayContext();
     update();
+}
+
+void GlobeWidget::setRadarSites(RadarSiteStore *sites)
+{
+    m_radarSites = sites;
+    if (m_radarSites)
+        connect(m_radarSites, &RadarSiteStore::changed, this, [this]() {
+            syncOverlayContext();
+            update();
+        });
+    syncOverlayContext();
+    update();
+}
+
+int GlobeWidget::radarPpiPrimitivesDrawn() const
+{
+    return m_overlay ? m_overlay->radarPpiPrimitivesDrawn() : 0;
 }
 
 void GlobeWidget::setMapTools(FlagStore *flags, RulerState *ruler)
@@ -441,6 +596,25 @@ void GlobeWidget::syncOverlayContext()
     ctx.cursorLatRad = m_cursorLat;
     ctx.tipTrack = m_tipTrack;
     ctx.tipPoint = m_tipPoint;
+    ctx.focusValid = m_focusValid;
+    ctx.focusLon = m_focusLon;
+    ctx.focusLat = m_focusLat;
+    ctx.focusLabel = m_focusLabel;
+    ctx.filterOverlay = m_filterOverlay;
+    ctx.compareLinksVisible = m_compareLinksVisible;
+    ctx.compareMaxIdx = m_compareMaxIdx;
+    ctx.compareSamples = &m_compareSamples;
+    ctx.radarSites = m_radarSites;
+    ctx.gateAutopsyVisible = m_gateAutopsyVisible;
+    ctx.gateAutopsy = &m_gateAutopsy;
+    ctx.fragmentBridgeVisible = m_fragmentBridgeVisible;
+    ctx.fragmentIdxA = m_fragmentIdxA;
+    ctx.fragmentIdxB = m_fragmentIdxB;
+    ctx.orphanClusterVisible = m_orphanClusterVisible;
+    ctx.orphanClusterId = m_orphanClusterId;
+    ctx.orphanPointCount = m_orphanPointCount;
+    ctx.orphanMeanSnr = m_orphanMeanSnr;
+    ctx.orphanPoints = &m_orphanPoints;
     m_overlay->setContext(ctx);
 }
 
@@ -550,6 +724,13 @@ void GlobeWidget::paintGL()
                          || (m_lasso && !m_lasso->vertices().isEmpty())
                          || (m_draw && !m_draw->features().isEmpty())
                          || m_drawCtrl.hasOverlayContent()
+                         || m_focusValid
+                         || m_filterOverlay.enabled
+                         || m_compareLinksVisible
+                         || m_gateAutopsyVisible
+                         || m_fragmentBridgeVisible
+                         || m_orphanClusterVisible
+                         || (m_radarSites && m_radarSites->ppiVisible() && !m_radarSites->sites().isEmpty())
                          || m_tipTrack >= 0;
     if (overlay || (m_overlay && m_overlay->isWanted())) {
         syncOverlayContext();
@@ -559,7 +740,7 @@ void GlobeWidget::paintGL()
 
     trackFps();
     emitStatus();
-    if (m_surface.pendingCount() > 0)
+    if (m_surface.pendingCount() > 0 || m_trackLayer.needsUploadRetry())
         update();
 }
 
@@ -688,7 +869,11 @@ void GlobeWidget::mouseReleaseEvent(QMouseEvent *e)
             if (geoAt(e->pos(), &lon, &lat))
                 m_ruler->addWaypoint(lat, lon);
         } else {
-            emit trackClicked(trackAt(e->pos()));
+            const int hit = trackAt(e->pos());
+            if (e->modifiers() & Qt::ControlModifier)
+                emit trackMultiSelectClicked(hit);
+            else
+                emit trackClicked(hit);
         }
     }
     updateHover(e->pos(), e->globalPos());
@@ -820,8 +1005,18 @@ QString GlobeWidget::trackTooltip(int index) const
         lines << tr("机型：%1").arg(t.aircraftType.toHtmlEscaped());
     if (!t.origin.isEmpty() || !t.destination.isEmpty())
         lines << tr("航线：%1 → %2").arg(t.origin.toHtmlEscaped(), t.destination.toHtmlEscaped());
-    lines << tr("点数：%1").arg(t.points.size());
-    lines << tr("时间：%1 ~ %2").arg(formatBeijingTime(t.minTime()), formatBeijingTime(t.maxTime()));
+    const RadarPointMode mode = m_trackLayer.radarPointMode();
+    const QVector<TrackPoint> &pts = t.pointsForMode(mode);
+    if (t.source == TrackSource::Radar && (t.hasRawPoints() || t.hasPredPoints())) {
+        lines << tr("点数：%1（当前：%2 | 平滑 %3 / 关联 %4 / 预测 %5）")
+                     .arg(pts.size()).arg(radarPointModeName(mode))
+                     .arg(t.points.size()).arg(t.rawPoints.size()).arg(t.predPoints.size());
+    } else {
+        lines << tr("点数：%1").arg(pts.size());
+    }
+    const qint64 tMin = pts.isEmpty() ? t.minTime() : pts.first().t;
+    const qint64 tMax = pts.isEmpty() ? t.maxTime() : pts.last().t;
+    lines << tr("时间：%1 ~ %2").arg(formatBeijingTime(tMin), formatBeijingTime(tMax));
     return QStringLiteral("<qt><div style='font-size:14px'>") + lines.join(QStringLiteral("<br>"))
          + QStringLiteral("</div></qt>");
 }
