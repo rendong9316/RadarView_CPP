@@ -28,6 +28,7 @@
 
 #include <QAction>
 #include <QApplication>
+#include <QCheckBox>
 #include <QDateTime>
 #include <QDialog>
 #include <QDialogButtonBox>
@@ -61,6 +62,7 @@
 #include <QToolTip>
 #include <QUndoStack>
 #include <QVector3D>
+#include <QWheelEvent>
 #include <QWindow>
 #include <QtEndian>
 #include <QtMath>
@@ -529,6 +531,76 @@ int runPointTest(const QString &input, const QString &trackFile)
                   QStringLiteral("清除区域筛选后恢复全部点（%1）").arg(canvas.visiblePointCount()));
         }
 
+        // 三轴显示量程：MATLAB XLim / YLim / ZLim 交互
+        {
+            const Point3dViewMode view = canvas.viewMode();
+            const QPair<double, double> xr0 = canvas.effectiveAxisRange(0);
+            const QPair<double, double> yr0 = canvas.effectiveAxisRange(1);
+            const QPair<double, double> zr0 = canvas.effectiveAxisRange(2);
+            double yaw0 = 0, pitch0 = 0, zoom0 = 0;
+            canvas.camera(&yaw0, &pitch0, &zoom0);
+
+            // 悬停 X 刻度轴滚轮：只缩放 X 轴
+            const QLineF xseg = canvas.axisRulerSegment(0);
+            const QPointF xmid = xseg.pointAt(0.5);
+            QWheelEvent wheel(xmid, QPointF(canvas.mapToGlobal(xmid.toPoint())), QPoint(),
+                              QPoint(0, 120), Qt::NoButton, Qt::NoModifier,
+                              Qt::NoScrollPhase, false);
+            QApplication::sendEvent(&canvas, &wheel);
+            const QPair<double, double> xr1 = canvas.effectiveAxisRange(0);
+            const QPair<double, double> yr1 = canvas.effectiveAxisRange(1);
+            const QPair<double, double> zr1 = canvas.effectiveAxisRange(2);
+            check((xr1.second - xr1.first) < (xr0.second - xr0.first) * 0.95,
+                  QStringLiteral("刻度轴滚轮只缩放该轴（X 量程 %1 -> %2）")
+                      .arg(xr0.second - xr0.first).arg(xr1.second - xr1.first));
+            check(qFuzzyCompare(yr1.first, yr0.first) && qFuzzyCompare(yr1.second, yr0.second)
+                      && qFuzzyCompare(zr1.first, zr0.first) && qFuzzyCompare(zr1.second, zr0.second),
+                  QStringLiteral("单轴缩放不动 Y/Z 量程"));
+            check(!canvas.axisRange(view, 0).autoMode && canvas.axisRange(view, 1).autoMode,
+                  QStringLiteral("被缩放的轴变为手动，其他轴保持自动"));
+            double yaw1 = 0, pitch1 = 0, zoom1 = 0;
+            canvas.camera(&yaw1, &pitch1, &zoom1);
+            check(qFuzzyCompare(yaw1, yaw0) && qFuzzyCompare(pitch1, pitch0)
+                      && qFuzzyCompare(zoom1, zoom0),
+                  QStringLiteral("改量程不改变相机（MATLAB 语义）"));
+
+            // 拖动 X 刻度轴：只平移 X 轴，不旋转视角
+            const QLineF xseg2 = canvas.axisRulerSegment(0);
+            const QPointF p0 = xseg2.pointAt(0.5);
+            const QPointF p1 = p0 + (xseg2.p2() - xseg2.p1()) * 0.1;
+            QMouseEvent press(QEvent::MouseButtonPress, p0, Qt::LeftButton, Qt::LeftButton,
+                              Qt::NoModifier);
+            QApplication::sendEvent(&canvas, &press);
+            QMouseEvent move(QEvent::MouseMove, p1, Qt::LeftButton, Qt::LeftButton,
+                             Qt::NoModifier);
+            QApplication::sendEvent(&canvas, &move);
+            QMouseEvent rel(QEvent::MouseButtonRelease, p1, Qt::LeftButton, Qt::NoButton,
+                            Qt::NoModifier);
+            QApplication::sendEvent(&canvas, &rel);
+            const QPair<double, double> xr2 = canvas.effectiveAxisRange(0);
+            const QPair<double, double> yr2 = canvas.effectiveAxisRange(1);
+            check(qAbs((xr2.first + xr2.second) * 0.5 - (xr1.first + xr1.second) * 0.5)
+                      > (xr1.second - xr1.first) * 1e-4,
+                  QStringLiteral("拖动刻度轴平移该轴量程"));
+            check(qFuzzyCompare(yr2.first, yr1.first) && qFuzzyCompare(yr2.second, yr1.second),
+                  QStringLiteral("拖动刻度只影响该轴"));
+            canvas.camera(&yaw1, &pitch1, &zoom1);
+            check(qFuzzyCompare(yaw1, yaw0) && qFuzzyCompare(pitch1, pitch0),
+                  QStringLiteral("拖动刻度不旋转视角"));
+
+            // 双击刻度轴：恢复该轴自动
+            QMouseEvent dbl(QEvent::MouseButtonDblClick, p1, Qt::LeftButton, Qt::LeftButton,
+                            Qt::NoModifier);
+            QApplication::sendEvent(&canvas, &dbl);
+            check(canvas.axisRange(view, 0).autoMode,
+                  QStringLiteral("双击刻度恢复该轴自动量程"));
+            const QPair<double, double> xr3 = canvas.effectiveAxisRange(0);
+            check(qFuzzyCompare(xr3.first, xr0.first) && qFuzzyCompare(xr3.second, xr0.second),
+                  QStringLiteral("恢复自动后量程回到数据范围"));
+            canvas.grab().save(QCoreApplication::applicationDirPath()
+                               + QStringLiteral("/pointtest_axis_limits.png"));
+        }
+
         // 强连续阈值：只影响"强连续点数"统计
         {
             canvas.setStrongThreshold(0.0);
@@ -755,6 +827,26 @@ int runPointTest(const QString &input, const QString &trackFile)
             w->setViewMode(Point3dViewMode::RVF);
             check(w->regionAppliedForView(Point3dViewMode::RVF),
                   QStringLiteral("切回原视图后区域筛选状态恢复"));
+        }
+
+        // 侧栏坐标轴量程控件（MATLAB XLim/YLim/ZLim 风格）
+        {
+            QScrollArea *side = w->findChild<QScrollArea *>(QStringLiteral("point3dSide"));
+            check(side != nullptr, QStringLiteral("侧栏存在"));
+            if (side) {
+                bool controlsOk = true;
+                for (int i = 0; i < 3; ++i) {
+                    controlsOk = controlsOk
+                        && side->findChild<QCheckBox *>(QStringLiteral("point3dLimitAuto%1").arg(i))
+                        && side->findChild<QDoubleSpinBox *>(QStringLiteral("point3dLimitMin%1").arg(i))
+                        && side->findChild<QDoubleSpinBox *>(QStringLiteral("point3dLimitMax%1").arg(i));
+                }
+                check(controlsOk,
+                      QStringLiteral("侧栏有三轴量程的自动/下限/上限控件"));
+                auto *auto0 = side->findChild<QCheckBox *>(QStringLiteral("point3dLimitAuto0"));
+                check(auto0 && auto0->isChecked(),
+                      QStringLiteral("应用区域筛选后量程控件回到自动"));
+            }
         }
 
         w->close();

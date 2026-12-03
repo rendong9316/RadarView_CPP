@@ -90,6 +90,12 @@ VSCode 风格的 Qt 外壳 + 自研 3D 地球（WGS84 椭球，加载本地 mbti
   - 已应用后再改数字 → **自动退回全量视图**（`onRegionSpinEdited` 清掉 filter），只显示候选框，点「应用」才重新放大+裁剪；
   - 「重置」清筛选回全量；数据重新导入后 `revalidateRegions()` 按新量程夹紧/复位各视图区间；
   - 自检用 `setRegionForCurrentView()` / `regionForView()` / `regionAppliedForView()`。
+- **三轴显示量程（MATLAB `XLim` / `YLim` / `ZLim` 风格）**：每个三轴视图各存一套 X/Y/Z 显示区间，默认「自动」跟随数据量程（有区域筛选时跟随筛选区间）；手动后固定，刻度按该区间重新标注，点迹/叠加航迹/区域框超出部分裁掉。鼠标操作对齐 MATLAB 3-D 默认交互：
+  - 悬停某条刻度轴上滚轮 = **只缩放该轴**（以光标处数值为锚点）；拖拽刻度轴 = **只平移该轴**；双击刻度轴 = **该轴恢复自动**；
+  - 绘图区滚轮 = 三轴同时缩放（改量程、不改相机；MATLAB 3-D 默认行为）；`Ctrl+滚轮` = 相机整体缩放（保留原习惯）；双击空白 = 相机 + 三轴量程一起复位；
+  - 区域筛选「应用/重置」时三轴量程回到自动（保持"框 = 绘图区边界"的既有语义）；侧栏「坐标轴量程」分组提供每轴自动勾选与上下限数值输入（`point3dLimitAuto/Min/Max*`）；
+  - 持久化：`point3d.axis_limits.rvf/raf/vaf`（`auto,lo,hi;auto,lo,hi;auto,lo,hi`），窗口会话 JSON 的 `axis_ranges` 也存一份；
+  - 自检用 `axisRulerSegment()` / `effectiveAxisRange()` / `axisRanges()`，覆盖单轴滚轮、拖拽、双击复位与视图独立。
 - 雷达 MAT 导入时 `parseRadarMat(..., raw=false)` 会把 `asscPointList` 一并读进 `Track::rawPoints` 入库，所以同一份数据能直接切换平滑/关联，不用导两遍；老库（v3 及以前）重导同一 MAT 会**原地补列**（`DbSaveJob` 对已存在且缺 `has_measure`/`has_raw` 的行做 `INSERT OR REPLACE`，不算新增，不影响批次计数）。
 - **`ReplayController::setRange` 不得随意重置当前时刻**（主窗口地图回放）：单独显示某条航迹、筛选、增删数据都会重算回放范围，范围变了但当前时刻仍在新范围内时必须原地保留（范围完全没变则直接返回，连回放状态都不打断）。历史上每次都跳回起点，表现为"在地图上点一条航迹，时间轴就跳回开头"。
 - 航迹选择属于单个窗口：只随窗口会话（`point3d.windows`）持久化，不写全局默认键，否则新开窗口会莫名继承别的窗口选过的航迹。

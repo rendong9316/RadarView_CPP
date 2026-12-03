@@ -2,6 +2,8 @@
 #define POINT3DCANVAS_H
 
 #include <QColor>
+#include <QLineF>
+#include <QPair>
 #include <QRectF>
 #include <QSet>
 #include <QVector>
@@ -82,6 +84,16 @@ public:
     Point3dRegion regionBox() const { return m_regionBox; }
     Point3dRegion regionExtent() const;       // 当前视图三个轴的数据量程
 
+    // 三轴显示量程（MATLAB XLim/YLim/ZLim）：每个三轴视图各存一套，默认自动跟随数据/区域筛选。
+    // 悬停刻度轴滚轮=只缩放该轴，拖动刻度=平移该轴，双击刻度=该轴恢复自动。
+    Point3dAxisRange axisRange(Point3dViewMode mode, int axis) const;
+    void setAxisRange(Point3dViewMode mode, int axis, const Point3dAxisRange &r);
+    Point3dAxisRanges axisRanges(Point3dViewMode mode) const;
+    void setAxisRanges(Point3dViewMode mode, const Point3dAxisRanges &r);
+    void resetAxisRanges(Point3dViewMode mode);          // 三轴全部恢复自动
+    QPair<double, double> effectiveAxisRange(int axis) const;  // 当前视图实际显示区间
+    QLineF axisRulerSegment(int axis);                   // 刻度轴在屏幕上的线段（自检/交互）
+
     void setCamera(double yaw, double pitch, double zoom,
                    double panX = 0.0, double panY = 0.0);
     void camera(double *yaw, double *pitch, double *zoom,
@@ -103,6 +115,7 @@ signals:
     void trackClicked(int batchNo, TrackSource source, qint64 t0, qint64 t1);  // 左键单击某条航迹
     void emptyClicked();          // 左键单击空白区域（无拖拽）
     void cameraChanged();
+    void axisRangesChanged();     // 三轴量程被滚轮/拖拽/双击/面板修改
     void hoverChanged();
     void statsChanged();          // 重绘后统计文字变化（供窗口状态栏刷新）
 
@@ -135,6 +148,13 @@ private:
     struct Limits {
         double xmin = 0.0, xmax = 1.0, ymin = 0.0, ymax = 1.0;
     };
+    struct EffectiveLimits {
+        double x0 = 0.0, x1 = 1.0, y0 = 0.0, y1 = 1.0, z0 = 0.0, z1 = 1.0;
+    };
+    struct RulerHit {
+        int axis = -1;      // 0=X 1=Y 2=Z，-1=未命中
+        double t = 0.0;     // 沿刻度轴的 0..1 位置
+    };
     struct Camera {
         double yaw = 42.0, pitch = 23.0, zoom = 1.0;
     };
@@ -147,6 +167,14 @@ private:
 
     void rebuildLimits();
     void updateBasis(const QRectF &plot);
+    void baseAxisRange(int axis, double *lo, double *hi) const;
+    void baseZRange(double *lo, double *hi) const;
+    void refreshEffectiveLimits();
+    void applyManualAxisRange(int axis, double lo, double hi);
+    void zoomAxisAt(int axis, double t, double factor);
+    void zoomAllAxes(double factor);
+    RulerHit rulerAt(const QPointF &pos);
+    double axisTAt(int axis, const QPointF &pos) const;
     void zRange(double *lo, double *hi) const;
     double normalizedX(double x) const;
     double normalizedY(double y) const;
@@ -183,6 +211,12 @@ private:
     double m_snrHi = std::numeric_limits<double>::quiet_NaN();
     Point3dRegion m_region;       // 已应用的区域筛选（裁剪 + 当作视图范围）
     Point3dRegion m_regionBox;    // 待应用的候选框（只画）
+    Point3dAxisRanges m_axisRanges[3];   // 三个视图各自的 X/Y/Z 显示量程
+    EffectiveLimits m_eff;        // 本次绘制实际使用的显示量程（auto + 手动合成）
+
+    int m_rulerDrag = -1;         // 正在拖动刻度缩放的是哪个轴
+    double m_rulerDragStartT = 0.0;
+    Point3dAxisRanges m_rulerDragStart;   // 拖动开始时的量程（用于增量平移）
 
     Camera m_cam;
     double m_panX = 0.0, m_panY = 0.0;   // 平移偏移（屏幕像素，叠加到投影中心）

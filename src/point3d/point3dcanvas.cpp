@@ -323,6 +323,158 @@ Point3dRegion Point3dCanvas::regionExtent() const
     return point3dRegionExtent(*m_data, m_viewMode);
 }
 
+// ---------------------------------------------------------------------------
+//  三轴显示量程（MATLAB XLim/YLim/ZLim）
+// ---------------------------------------------------------------------------
+Point3dAxisRange Point3dCanvas::axisRange(Point3dViewMode mode, int axis) const
+{
+    if (axis < 0 || axis > 2)
+        return Point3dAxisRange();
+    return m_axisRanges[int(mode)].axis[axis];
+}
+
+void Point3dCanvas::setAxisRange(Point3dViewMode mode, int axis, const Point3dAxisRange &r)
+{
+    if (axis < 0 || axis > 2)
+        return;
+    m_axisRanges[int(mode)].axis[axis] = r;
+    update();
+    emit axisRangesChanged();
+}
+
+Point3dAxisRanges Point3dCanvas::axisRanges(Point3dViewMode mode) const
+{
+    return m_axisRanges[int(mode)];
+}
+
+void Point3dCanvas::setAxisRanges(Point3dViewMode mode, const Point3dAxisRanges &r)
+{
+    m_axisRanges[int(mode)] = r;
+    update();
+    emit axisRangesChanged();
+}
+
+void Point3dCanvas::resetAxisRanges(Point3dViewMode mode)
+{
+    Point3dAxisRanges &r = m_axisRanges[int(mode)];
+    for (int i = 0; i < 3; ++i)
+        r.axis[i] = Point3dAxisRange();
+    update();
+    emit axisRangesChanged();
+}
+
+QPair<double, double> Point3dCanvas::effectiveAxisRange(int axis) const
+{
+    double lo = 0.0, hi = 1.0;
+    baseAxisRange(axis, &lo, &hi);
+    if (axis >= 0 && axis <= 2) {
+        const Point3dAxisRange &r = m_axisRanges[int(m_viewMode)].axis[axis];
+        if (!r.autoMode && r.hi > r.lo) {
+            lo = r.lo;
+            hi = r.hi;
+        }
+    }
+    return qMakePair(lo, hi);
+}
+
+QLineF Point3dCanvas::axisRulerSegment(int axis)
+{
+    updateBasis(plotRect());
+    switch (axis) {
+    case 0:
+        return QLineF(project(0, -1, -1), project(1, -1, -1));
+    case 1:
+        return QLineF(project(-1, 0, -1), project(-1, 1, -1));
+    case 2:
+        return QLineF(project(-1, -1, 0), project(-1, -1, 1));
+    default:
+        return QLineF();
+    }
+}
+
+double Point3dCanvas::axisTAt(int axis, const QPointF &pos) const
+{
+    QLineF seg;
+    switch (axis) {
+    case 0: seg = QLineF(project(0, -1, -1), project(1, -1, -1)); break;
+    case 1: seg = QLineF(project(-1, 0, -1), project(-1, 1, -1)); break;
+    case 2: seg = QLineF(project(-1, -1, 0), project(-1, -1, 1)); break;
+    default: return 0.0;
+    }
+    const QPointF d = seg.p2() - seg.p1();
+    const double len2 = d.x() * d.x() + d.y() * d.y();
+    if (len2 <= 1e-12)
+        return 0.5;
+    return ((pos.x() - seg.p1().x()) * d.x() + (pos.y() - seg.p1().y()) * d.y()) / len2;
+}
+
+// 鼠标是否落在某条刻度轴的附近（刻度线/刻度数字所在的窄带）
+Point3dCanvas::RulerHit Point3dCanvas::rulerAt(const QPointF &pos)
+{
+    updateBasis(plotRect());
+    const double threshold = ui::sz(20);
+    RulerHit hit;
+    double best = threshold;
+    for (int axis = 0; axis < 3; ++axis) {
+        QLineF seg;
+        if (axis == 0)
+            seg = QLineF(project(0, -1, -1), project(1, -1, -1));
+        else if (axis == 1)
+            seg = QLineF(project(-1, 0, -1), project(-1, 1, -1));
+        else
+            seg = QLineF(project(-1, -1, 0), project(-1, -1, 1));
+        const double d = distanceToSegment(pos, seg.p1(), seg.p2());
+        if (d < best) {
+            best = d;
+            hit.axis = axis;
+            hit.t = qBound(0.0, axisTAt(axis, pos), 1.0);
+        }
+    }
+    return hit;
+}
+
+void Point3dCanvas::applyManualAxisRange(int axis, double lo, double hi)
+{
+    if (axis < 0 || axis > 2 || !(hi > lo))
+        return;
+    Point3dAxisRange &r = m_axisRanges[int(m_viewMode)].axis[axis];
+    r.autoMode = false;
+    r.lo = lo;
+    r.hi = hi;
+    update();
+    emit axisRangesChanged();
+}
+
+// 以 t（0..1）对应的数值为锚点缩放单轴：factor<1 放大（量程收窄），>1 缩小（量程变宽）
+void Point3dCanvas::zoomAxisAt(int axis, double t, double factor)
+{
+    if (!m_data || m_data->frames.isEmpty() || !(factor > 0.0))
+        return;
+    const QPair<double, double> range = effectiveAxisRange(axis);
+    const double lo = range.first, hi = range.second;
+    if (!(hi > lo))
+        return;
+    const double anchor = lo + qBound(0.0, t, 1.0) * (hi - lo);
+    const double nlo = anchor + (lo - anchor) * factor;
+    const double nhi = anchor + (hi - anchor) * factor;
+    applyManualAxisRange(axis, nlo, nhi);
+}
+
+// 绘图区滚轮：三轴同时缩放（MATLAB 3-D 默认行为，改量程而不是改动立方体大小）
+void Point3dCanvas::zoomAllAxes(double factor)
+{
+    if (!m_data || m_data->frames.isEmpty() || !(factor > 0.0))
+        return;
+    for (int axis = 0; axis < 3; ++axis) {
+        const QPair<double, double> range = effectiveAxisRange(axis);
+        const double lo = range.first, hi = range.second;
+        if (!(hi > lo))
+            continue;
+        const double c = (lo + hi) * 0.5;
+        applyManualAxisRange(axis, c + (lo - c) * factor, c + (hi - c) * factor);
+    }
+}
+
 void Point3dCanvas::setIsolatedBatches(const QSet<int> &batches)
 {
     if (batches != m_isolatedBatches) {
@@ -457,9 +609,19 @@ void Point3dCanvas::updateBasis(const QRectF &plot)
 
 void Point3dCanvas::zRange(double *lo, double *hi) const
 {
+    baseZRange(lo, hi);
+    const Point3dAxisRange &m = m_axisRanges[int(m_viewMode)].axis[2];
+    if (!m.autoMode && m.hi > m.lo) {
+        *lo = m.lo;
+        *hi = m.hi;
+    }
+}
+
+// Z 轴自动量程：有区域筛选时是框的 Z 区间，否则是当前滑动窗口的帧号范围
+void Point3dCanvas::baseZRange(double *lo, double *hi) const
+{
     *lo = 0.0;
     *hi = 1.0;
-    // 区域筛选应用后，Z 轴范围就是框的 Z 区间（框 = 绘图区边界）
     if (m_region.valid && m_region.z1 > m_region.z0) {
         *lo = m_region.z0;
         *hi = m_region.z1;
@@ -482,26 +644,70 @@ void Point3dCanvas::zRange(double *lo, double *hi) const
     }
 }
 
-double Point3dCanvas::normalizedX(double x) const
+// X/Y 轴自动量程：有区域筛选时是筛选区间，否则是当前视图的数据量程
+void Point3dCanvas::baseAxisRange(int axis, double *lo, double *hi) const
 {
+    if (axis == 2) {
+        baseZRange(lo, hi);
+        return;
+    }
     if (m_region.valid) {
-        const double span = m_region.x1 - m_region.x0;
-        return span > 0.0 ? 2.0 * (x - m_region.x0) / span - 1.0 : 0.0;
+        if (axis == 0) {
+            *lo = m_region.x0;
+            *hi = m_region.x1;
+        } else {
+            *lo = m_region.y0;
+            *hi = m_region.y1;
+        }
+        return;
     }
     const Limits &l = m_limits[int(m_viewMode)];
-    const double span = l.xmax - l.xmin;
-    return span > 0.0 ? 2.0 * (x - l.xmin) / span - 1.0 : 0.0;
+    if (axis == 0) {
+        *lo = l.xmin;
+        *hi = l.xmax;
+    } else {
+        *lo = l.ymin;
+        *hi = l.ymax;
+    }
+    if (!(*hi > *lo)) {
+        *lo -= 0.5;
+        *hi += 0.5;
+    }
+}
+
+void Point3dCanvas::refreshEffectiveLimits()
+{
+    baseAxisRange(0, &m_eff.x0, &m_eff.x1);
+    baseAxisRange(1, &m_eff.y0, &m_eff.y1);
+    baseAxisRange(2, &m_eff.z0, &m_eff.z1);
+    const Point3dAxisRanges &r = m_axisRanges[int(m_viewMode)];
+    for (int i = 0; i < 3; ++i) {
+        const Point3dAxisRange &a = r.axis[i];
+        if (a.autoMode || !(a.hi > a.lo))
+            continue;
+        if (i == 0) {
+            m_eff.x0 = a.lo;
+            m_eff.x1 = a.hi;
+        } else if (i == 1) {
+            m_eff.y0 = a.lo;
+            m_eff.y1 = a.hi;
+        } else {
+            m_eff.z0 = a.lo;
+            m_eff.z1 = a.hi;
+        }
+    }
+}
+
+double Point3dCanvas::normalizedX(double x) const
+{
+    const double span = m_eff.x1 - m_eff.x0;
+    return span > 0.0 ? 2.0 * (x - m_eff.x0) / span - 1.0 : 0.0;
 }
 
 double Point3dCanvas::normalizedY(double y) const
 {
-    if (m_region.valid) {
-        const double span = m_region.y1 - m_region.y0;
-        return span > 0.0 ? 2.0 * (y - m_region.y0) / span - 1.0 : 0.0;
-    }
-    const Limits &l = m_limits[int(m_viewMode)];
-    const double span = l.ymax - l.ymin;
-    return span > 0.0 ? 2.0 * (y - l.ymin) / span - 1.0 : 0.0;
+    const double span = m_eff.y1 - m_eff.y0;
+    return span > 0.0 ? 2.0 * (y - m_eff.y0) / span - 1.0 : 0.0;
 }
 
 double Point3dCanvas::normalizedZ(double z, double zlo, double zhi) const
@@ -566,9 +772,9 @@ void Point3dCanvas::paintEvent(QPaintEvent *)
     p.fillRect(rect(), QColor(9, 12, 20));
 
     const QRectF plot = plotRect();
-    double zlo = 0.0, zhi = 1.0;
-    zRange(&zlo, &zhi);
     updateBasis(plot);
+    refreshEffectiveLimits();
+    double zlo = m_eff.z0, zhi = m_eff.z1;
 
     if (!m_data || m_data->frames.isEmpty()) {
         p.setRenderHint(QPainter::Antialiasing, true);
@@ -580,9 +786,13 @@ void Point3dCanvas::paintEvent(QPaintEvent *)
     }
 
     drawGridAndAxes(p, plot, zlo, zhi);
+    // 手动 XLim/YLim/ZLim 收窄时，超出立方体的点/航迹/区域框按 MATLAB 语义裁掉
+    p.save();
+    p.setClipRect(plot);
     drawDetections(p, zlo, zhi);
     drawTracks(p, zlo, zhi);
     drawRegionBox(p, zlo, zhi);
+    p.restore();
     drawAxisTicks(p, zlo, zhi);       // 刻度/轴标题最后画，避免被密集点云盖住
     drawHover(p);
     drawTitle(p, plot, zlo, zhi);
@@ -649,13 +859,9 @@ void Point3dCanvas::drawAxisTicks(QPainter &p, double zlo, double zhi)
         return project(nx, ny, nz);
     };
 
-    Limits lim = m_limits[int(m_viewMode)];
-    if (m_region.valid) {
-        lim.xmin = m_region.x0;
-        lim.xmax = m_region.x1;
-        lim.ymin = m_region.y0;
-        lim.ymax = m_region.y1;
-    }
+    // X/Y 显示量程：自动时跟随数据/区域筛选，手动时就是 XLim/YLim
+    const double xlo = m_eff.x0, xhi = m_eff.x1;
+    const double ylo = m_eff.y0, yhi = m_eff.y1;
 
     p.setFont(plotFont(ui::px(0.46 * m_labelScale)));
     const QColor tickColor(214, 224, 240, 210);
@@ -663,15 +869,15 @@ void Point3dCanvas::drawAxisTicks(QPainter &p, double zlo, double zhi)
     const QFontMetricsF fm(p.font());
     const double fontH = fm.height();
 
-    const double xSpan = lim.xmax - lim.xmin;
-    const double ySpan = lim.ymax - lim.ymin;
+    const double xSpan = xhi - xlo;
+    const double ySpan = yhi - ylo;
     const double zSpan = zhi - zlo;
     auto labelWidth = [&fm](double lo, double hi) {
         return qMax(fm.width(QString::number(lo, 'g', 6)),
                     fm.width(QString::number(hi, 'g', 6)));
     };
-    const double xLabelW = labelWidth(lim.xmin, lim.xmax) + ui::sz(14);
-    const double yLabelW = labelWidth(lim.ymin, lim.ymax) + ui::sz(12);
+    const double xLabelW = labelWidth(xlo, xhi) + ui::sz(14);
+    const double yLabelW = labelWidth(ylo, yhi) + ui::sz(12);
     const double zLabelW = labelWidth(zlo, zhi) + ui::sz(12);
 
     const double xLen = QLineF(P(0, -1, -1), P(1, -1, -1)).length();
@@ -683,14 +889,14 @@ void Point3dCanvas::drawAxisTicks(QPainter &p, double zlo, double zhi)
 
     const double xStep = niceStep(xSpan, xCount);
     const double yStep = niceStep(ySpan, yCount);
-    for (double v = lim.xmin; v <= lim.xmax + 1e-9; v += xStep) {
+    for (double v = xlo; v <= xhi + 1e-9; v += xStep) {
         const QPointF pos = P(normalizedX(v), -1, -1);
         p.setPen(tickColor);
         p.drawLine(pos, pos + QPointF(0, ui::sz(4)));
         p.drawText(QRectF(pos.x() - xLabelW / 2.0, pos.y() + ui::sz(6), xLabelW, fontH),
                    Qt::AlignHCenter | Qt::AlignTop, tickText(v, xStep));
     }
-    for (double v = lim.ymin; v <= lim.ymax + 1e-9; v += yStep) {
+    for (double v = ylo; v <= yhi + 1e-9; v += yStep) {
         const QPointF pos = P(-1, normalizedY(v), -1);
         p.setPen(tickColor);
         p.drawLine(pos, pos + QPointF(-ui::sz(4), 0));
@@ -1121,6 +1327,30 @@ void Point3dCanvas::drawTitle(QPainter &p, const QRectF &plot, double zlo, doubl
 
 void Point3dCanvas::mousePressEvent(QMouseEvent *e)
 {
+    // 左键按在刻度轴附近：MATLAB rulerPanInteraction —— 拖动该轴量程
+    if (e->button() == Qt::LeftButton && m_data && !m_data->frames.isEmpty()) {
+        const RulerHit hit = rulerAt(e->pos());
+        if (hit.axis >= 0) {
+            Point3dAxisRange &r = m_axisRanges[int(m_viewMode)].axis[hit.axis];
+            if (r.autoMode) {             // 自动量程先固化成手动，再开始平移
+                const QPair<double, double> eff = effectiveAxisRange(hit.axis);
+                r.autoMode = false;
+                r.lo = eff.first;
+                r.hi = eff.second;
+                emit axisRangesChanged();
+            }
+            m_rulerDrag = hit.axis;
+            m_rulerDragStartT = axisTAt(hit.axis, e->pos());
+            m_rulerDragStart = m_axisRanges[int(m_viewMode)];
+            m_dragging = false;
+            m_dragButton = Qt::NoButton;
+            setCursor(Qt::ClosedHandCursor);
+            setFocus(Qt::MouseFocusReason);
+            e->accept();
+            return;
+        }
+    }
+
     // 左键拖拽 = 旋转视角；右键拖拽 = 平移视图
     if (e->button() == Qt::LeftButton || e->button() == Qt::RightButton) {
         m_dragging = true;
@@ -1141,6 +1371,23 @@ void Point3dCanvas::mousePressEvent(QMouseEvent *e)
 
 void Point3dCanvas::mouseMoveEvent(QMouseEvent *e)
 {
+    // 拖动刻度轴：按沿轴方向的位移平移该轴量程（与 MATLAB 刻度拖动一致）
+    if (m_rulerDrag >= 0) {
+        const double t = axisTAt(m_rulerDrag, e->pos());
+        const Point3dAxisRange &orig = m_rulerDragStart.axis[m_rulerDrag];
+        const double span = orig.hi - orig.lo;
+        if (span > 0.0) {
+            const double shift = (t - m_rulerDragStartT) * span;
+            Point3dAxisRange &r = m_axisRanges[int(m_viewMode)].axis[m_rulerDrag];
+            r.autoMode = false;
+            r.lo = orig.lo - shift;
+            r.hi = orig.hi - shift;
+            update();
+            emit axisRangesChanged();
+        }
+        return;
+    }
+
     if (m_dragging) {
         const QPoint d = e->pos() - m_lastMouse;
         if (!m_movedSincePress && (e->pos() - m_pressPos).manhattanLength() > 3)
@@ -1163,8 +1410,11 @@ void Point3dCanvas::mouseMoveEvent(QMouseEvent *e)
     int bestPoint = -1;
     if (bestTrack < 0) {
         double bestDist = 1e9;
+        const QRectF plot = plotRect();
         for (int i = 0; i < m_projected.size(); ++i) {
             const ProjectedPoint &pp = m_projected.at(i);
+            if (!plot.contains(pp.screen))
+                continue;                   // 被手动量程裁掉的点不参与悬停
             const double d = QLineF(e->pos(), pp.screen).length();
             const double limit = qMax(9.0, double(pp.radius) + 5.0);
             if (d <= limit && d < bestDist) {
@@ -1185,12 +1435,24 @@ void Point3dCanvas::mouseMoveEvent(QMouseEvent *e)
         update();
         emit hoverChanged();
     }
-    setCursor(bestPoint >= 0 || bestTrack >= 0 ? Qt::PointingHandCursor : Qt::ArrowCursor);
+    if (bestPoint >= 0 || bestTrack >= 0)
+        setCursor(Qt::PointingHandCursor);
+    else if (m_data && !m_data->frames.isEmpty() && rulerAt(e->pos()).axis >= 0)
+        setCursor(Qt::OpenHandCursor);      // 刻度轴：可拖动平移 / 滚轮单独缩放
+    else
+        setCursor(Qt::ArrowCursor);
     QWidget::mouseMoveEvent(e);
 }
 
 void Point3dCanvas::mouseReleaseEvent(QMouseEvent *e)
 {
+    if (m_rulerDrag >= 0 && e->button() == Qt::LeftButton) {
+        m_rulerDrag = -1;
+        setCursor(Qt::OpenHandCursor);
+        emit axisRangesChanged();       // 松手后再通知一次，窗口据此落盘
+        e->accept();
+        return;
+    }
     if (m_dragging && e->button() == m_dragButton) {
         const bool isLeftClick = e->button() == Qt::LeftButton && !m_movedSincePress;
         const bool hitOnTrack = isLeftClick && m_pressTrack >= 0 && m_pressTrack < m_tracks.size();
@@ -1218,12 +1480,24 @@ void Point3dCanvas::mouseReleaseEvent(QMouseEvent *e)
 void Point3dCanvas::mouseDoubleClickEvent(QMouseEvent *e)
 {
     if (e->button() == Qt::LeftButton) {
+        // MATLAB：双击刻度轴 -> 该轴恢复自动量程
+        if (m_data && !m_data->frames.isEmpty()) {
+            const RulerHit hit = rulerAt(e->pos());
+            if (hit.axis >= 0) {
+                m_axisRanges[int(m_viewMode)].axis[hit.axis] = Point3dAxisRange();
+                update();
+                emit axisRangesChanged();
+                e->accept();
+                return;
+            }
+        }
         const int t = hitTrack(e->pos());
         if (t >= 0) {
             const ProjectedTrack &pt = m_tracks.at(t);
             emit trackActivated(pt.batchNo, pt.source, pt.t0, pt.t1);
         } else {
             resetCamera();
+            resetAxisRanges(m_viewMode);   // 双击空白：相机 + 三轴量程一起复位
         }
     }
     QWidget::mouseDoubleClickEvent(e);
@@ -1231,9 +1505,34 @@ void Point3dCanvas::mouseDoubleClickEvent(QMouseEvent *e)
 
 void Point3dCanvas::wheelEvent(QWheelEvent *e)
 {
-    m_cam.zoom = qBound(0.25, m_cam.zoom * std::pow(1.0015, e->angleDelta().y()), 8.0);
-    update();
-    emit cameraChanged();
+    const int dy = e->angleDelta().y();
+    if (dy == 0) {
+        e->ignore();
+        return;
+    }
+    const double steps = qBound(-8.0, double(dy) / 120.0, 8.0);
+
+    // Ctrl+滚轮：保留原来的相机整体缩放（立方体变大变小，刻度不变）
+    if (e->modifiers() & Qt::ControlModifier) {
+        m_cam.zoom = qBound(0.25, m_cam.zoom * std::pow(1.0015, dy), 8.0);
+        update();
+        emit cameraChanged();
+        e->accept();
+        return;
+    }
+
+    // MATLAB 3-D 默认交互：滚轮改坐标轴量程，而不是改相机
+    // 悬停在某条刻度轴附近 -> 只缩放该轴；否则三轴同时缩放
+    if (!m_data || m_data->frames.isEmpty()) {
+        e->accept();
+        return;
+    }
+    const RulerHit hit = rulerAt(e->pos());
+    const double factor = std::pow(0.85, steps);   // 上滚放大（量程收窄），下滚缩小
+    if (hit.axis >= 0)
+        zoomAxisAt(hit.axis, hit.t, factor);
+    else
+        zoomAllAxes(factor);
     e->accept();
 }
 

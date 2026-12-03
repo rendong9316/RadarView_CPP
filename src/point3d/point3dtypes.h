@@ -110,6 +110,20 @@ struct Point3dDataset {
     bool isEmpty() const { return frames.isEmpty(); }
 };
 
+// 单轴显示量程：对应 MATLAB 的 XLim / YLim / ZLim。
+// autoMode=true 时跟随数据量程（有区域筛选时跟随筛选区间）；
+// 用户改刻度/拖拽/输入数值后变为手动，固定不变，直到点「自动」。
+struct Point3dAxisRange {
+    bool autoMode = true;
+    double lo = 0.0;
+    double hi = 1.0;
+};
+
+// 一个三轴视图的 X/Y/Z 三套量程
+struct Point3dAxisRanges {
+    Point3dAxisRange axis[3];
+};
+
 // 区域筛选框：坐标就是"当前视图坐标"（X/Y 随视图模式变化）+ 帧值 Z。
 // valid=false 表示不筛选（全量）。
 struct Point3dRegion {

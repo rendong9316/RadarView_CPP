@@ -713,6 +713,22 @@ QJsonObject Point3dWindow::sessionJson() const
     o.insert(QStringLiteral("view_mode"), int(m_sideSettings->viewMode()));
     o.insert(QStringLiteral("window_length"), m_canvas->windowLength());
     o.insert(QStringLiteral("regions"), m_sideSettings->regionsToJson());
+
+    // 三轴量程（MATLAB XLim/YLim/ZLim）：三个视图各一套，随窗口会话恢复
+    QJsonArray axisRanges;
+    for (int mode = 0; mode < 3; ++mode) {
+        const Point3dAxisRanges ar = m_canvas->axisRanges(Point3dViewMode(mode));
+        QJsonArray axes;
+        for (int a = 0; a < 3; ++a) {
+            QJsonObject ao;
+            ao.insert(QStringLiteral("auto"), ar.axis[a].autoMode);
+            ao.insert(QStringLiteral("lo"), ar.axis[a].lo);
+            ao.insert(QStringLiteral("hi"), ar.axis[a].hi);
+            axes.append(ao);
+        }
+        axisRanges.append(axes);
+    }
+    o.insert(QStringLiteral("axis_ranges"), axisRanges);
     o.insert(QStringLiteral("geometry"),
              QString::fromLatin1(saveGeometry().toBase64()));
     o.insert(QStringLiteral("number"), m_number);
@@ -736,6 +752,20 @@ void Point3dWindow::restoreSession(const QJsonObject &obj)
     // 区域筛选（三个视图各一套）：先恢复状态，再切视图，切完统一套用到画布
     m_sideSettings->restoreRegionsFromJson(obj.value(QStringLiteral("regions")).toArray());
 
+    // 三轴量程：先恢复三个视图，再按当前视图刷新侧栏
+    const QJsonArray axisRanges = obj.value(QStringLiteral("axis_ranges")).toArray();
+    for (int mode = 0; mode < 3 && mode < axisRanges.size(); ++mode) {
+        const QJsonArray axes = axisRanges.at(mode).toArray();
+        Point3dAxisRanges ranges;
+        for (int a = 0; a < 3 && a < axes.size(); ++a) {
+            const QJsonObject ao = axes.at(a).toObject();
+            ranges.axis[a].autoMode = ao.value(QStringLiteral("auto")).toBool(true);
+            ranges.axis[a].lo = ao.value(QStringLiteral("lo")).toDouble(0.0);
+            ranges.axis[a].hi = ao.value(QStringLiteral("hi")).toDouble(1.0);
+        }
+        m_canvas->setAxisRanges(Point3dViewMode(mode), ranges);
+    }
+
     const int mode = obj.value(QStringLiteral("view_mode")).toInt(
         int(Point3dViewMode::RVF));
     m_sideSettings->setViewMode(Point3dViewMode(mode));
@@ -743,6 +773,7 @@ void Point3dWindow::restoreSession(const QJsonObject &obj)
     m_canvas->setViewMode(resolvedMode);
     syncViewMenuChecks(resolvedMode);
     m_sideSettings->loadRegionForCurrentView();
+    m_sideSettings->loadAxisRangesForCurrentView();
 
     const int len = obj.value(QStringLiteral("window_length")).toInt(0);
     m_sideSettings->setWindowLength(len);
@@ -1228,6 +1259,7 @@ void Point3dWindow::onImportDone()
     // 数据变了：各视图的区域区间按新量程夹紧/复位，再套用到画布
     m_sideSettings->revalidateRegions();
     m_sideSettings->loadRegionForCurrentView();
+    m_sideSettings->loadAxisRangesForCurrentView();   // 自动量程跟随新数据刷新
     syncPlaybackUi();
     updatePlaybackUi();
 
@@ -1398,8 +1430,10 @@ void Point3dWindow::setSidePanelPage(int page, bool show)
     if (!m_restoring) {
         if (!visible)
             m_canvas->setRegionBox(Point3dRegion());
-        else if (settingsActive)
+        else if (settingsActive) {
             m_sideSettings->loadRegionForCurrentView();
+            m_sideSettings->loadAxisRangesForCurrentView();
+        }
         app::setValue(QStringLiteral("point3d.side_panel"), visible);
         app::setValue(QStringLiteral("point3d.side_page"), m_sideStack->currentIndex());
     }
@@ -1457,6 +1491,7 @@ void Point3dWindow::closeEvent(QCloseEvent *e)
         m_job = nullptr;
     }
     saveSettings();
+    m_sideSettings->flushAxisRanges();
     app::flushSettings();
     emit closed();
     QWidget::closeEvent(e);

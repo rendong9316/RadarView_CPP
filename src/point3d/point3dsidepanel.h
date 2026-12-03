@@ -16,6 +16,7 @@ class QListWidget;
 class QListWidgetItem;
 class QPushButton;
 class QSpinBox;
+class QTimer;
 
 class Point3dCanvas;
 
@@ -60,6 +61,11 @@ public:
     QJsonArray regionsToJson() const;
     void restoreRegionsFromJson(const QJsonArray &regions);
 
+    // 坐标轴量程（MATLAB XLim/YLim/ZLim）：控件随画布/视图刷新
+    void loadAxisRangesForCurrentView();
+    void refreshAxisRangeUi() { loadAxisRangesForCurrentView(); }
+    void flushAxisRanges();
+
 signals:
     void viewModeChanged(Point3dViewMode mode);
     void statusChanged();
@@ -90,6 +96,12 @@ private:
     void persistRegion(int mode);
     void updateRegionButtons();
     bool regionBoxVisible() const;
+
+    void onAxisLimitEdited(int axis);
+    void onAxisAutoToggled(int axis, bool automatic);
+    void onCanvasAxisRangesChanged();
+    void persistAxisRanges();
+    void schedulePersistAxisRanges();
 
     Point3dCanvas *m_canvas = nullptr;
     const Point3dDataset *m_data = nullptr;
@@ -125,6 +137,16 @@ private:
     QPushButton *m_regionApplyBtn = nullptr;
     QPushButton *m_regionResetBtn = nullptr;
     ViewRegion m_viewRegions[3];
+
+    // 坐标轴量程（XLim/YLim/ZLim）
+    QLabel *m_limitAxisLabel[3] = { nullptr, nullptr, nullptr };
+    QCheckBox *m_limitAuto[3] = { nullptr, nullptr, nullptr };
+    QDoubleSpinBox *m_limitMin[3] = { nullptr, nullptr, nullptr };
+    QDoubleSpinBox *m_limitMax[3] = { nullptr, nullptr, nullptr };
+    QPushButton *m_limitAllAutoBtn = nullptr;
+    QTimer *m_limitSaveTimer = nullptr;
+    bool m_limitLoading = false;
+
     bool m_regionLoading = false;
     bool m_panelActive = true;
     bool m_restoring = false;

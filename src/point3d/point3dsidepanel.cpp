@@ -22,6 +22,7 @@
 #include <QPushButton>
 #include <QSignalBlocker>
 #include <QSpinBox>
+#include <QTimer>
 #include <QVBoxLayout>
 
 #include <cmath>
@@ -324,6 +325,44 @@ void Point3dSidePanel::buildUi()
         lay->addWidget(g);
     }
 
+    // ---- 坐标轴量程（MATLAB XLim / YLim / ZLim）----
+    {
+        QGroupBox *g = new QGroupBox(QStringLiteral("坐标轴量程"), page);
+        QVBoxLayout *gl = new QVBoxLayout(g);
+        gl->setContentsMargins(ui::sz(8), ui::sz(10), ui::sz(8), ui::sz(8));
+        gl->setSpacing(ui::sz(5));
+        QLabel *hint = new QLabel(
+            QStringLiteral("滚轮悬停刻度缩放该轴 · 拖动刻度平移 · 双击刻度恢复自动"), g);
+        hint->setWordWrap(true);
+        gl->addWidget(hint);
+        for (int i = 0; i < 3; ++i) {
+            m_limitAxisLabel[i] = new QLabel(g);
+            gl->addWidget(m_limitAxisLabel[i]);
+            QHBoxLayout *row = new QHBoxLayout;
+            row->setSpacing(ui::sz(4));
+            m_limitAuto[i] = new QCheckBox(QStringLiteral("自动"), g);
+            m_limitAuto[i]->setObjectName(QStringLiteral("point3dLimitAuto%1").arg(i));
+            m_limitAuto[i]->setToolTip(QStringLiteral("跟随数据量程（有区域筛选时跟随筛选区间）"));
+            m_limitMin[i] = mkSpin(g, -1.0e9, 1.0e9, 0.0, 1.0, 3);
+            m_limitMin[i]->setObjectName(QStringLiteral("point3dLimitMin%1").arg(i));
+            m_limitMax[i] = mkSpin(g, -1.0e9, 1.0e9, 1.0, 1.0, 3);
+            m_limitMax[i]->setObjectName(QStringLiteral("point3dLimitMax%1").arg(i));
+            m_limitMin[i]->setToolTip(QStringLiteral("该轴显示下限（对应 MATLAB %1Lim(1)）")
+                                          .arg(i == 0 ? "X" : i == 1 ? "Y" : "Z"));
+            m_limitMax[i]->setToolTip(QStringLiteral("该轴显示上限（对应 MATLAB %1Lim(2)）")
+                                          .arg(i == 0 ? "X" : i == 1 ? "Y" : "Z"));
+            row->addWidget(m_limitAuto[i]);
+            row->addWidget(m_limitMin[i], 1);
+            row->addWidget(new QLabel(QStringLiteral("至"), g));
+            row->addWidget(m_limitMax[i], 1);
+            gl->addLayout(row);
+        }
+        m_limitAllAutoBtn = new QPushButton(QStringLiteral("全部自动"), g);
+        m_limitAllAutoBtn->setToolTip(QStringLiteral("三轴量程都恢复为自动（跟随数据/区域筛选）"));
+        gl->addWidget(m_limitAllAutoBtn);
+        lay->addWidget(g);
+    }
+
     lay->addStretch(1);
     setWidget(page);
 }
@@ -393,6 +432,34 @@ void Point3dSidePanel::connectSignals()
     }
     connect(m_regionApplyBtn, &QPushButton::clicked, this, &Point3dSidePanel::applyRegion);
     connect(m_regionResetBtn, &QPushButton::clicked, this, &Point3dSidePanel::resetRegion);
+
+    // 坐标轴量程：自动勾选 + 数值编辑；滚轮/拖拽刻度也走同一条刷新链路
+    for (int i = 0; i < 3; ++i) {
+        connect(m_limitAuto[i], &QCheckBox::toggled, this, [this, i](bool on) {
+            onAxisAutoToggled(i, on);
+        });
+        connect(m_limitMin[i], QOverload<double>::of(&QDoubleSpinBox::valueChanged),
+                this, [this, i](double) { onAxisLimitEdited(i); });
+        connect(m_limitMax[i], QOverload<double>::of(&QDoubleSpinBox::valueChanged),
+                this, [this, i](double) { onAxisLimitEdited(i); });
+    }
+    connect(m_limitAllAutoBtn, &QPushButton::clicked, this, [this]() {
+        if (m_restoring)
+            return;
+        m_canvas->resetAxisRanges(m_canvas->viewMode());
+        loadAxisRangesForCurrentView();
+        schedulePersistAxisRanges();
+        emit statusChanged();
+    });
+    m_limitSaveTimer = new QTimer(this);
+    m_limitSaveTimer->setSingleShot(true);
+    m_limitSaveTimer->setInterval(300);
+    connect(m_limitSaveTimer, &QTimer::timeout, this, [this]() {
+        if (!m_restoring)
+            persistAxisRanges();
+    });
+    connect(m_canvas, &Point3dCanvas::axisRangesChanged,
+            this, &Point3dSidePanel::onCanvasAxisRangesChanged);
 
     connect(m_viewCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
             this, &Point3dSidePanel::onViewModeChanged);
@@ -511,6 +578,28 @@ void Point3dSidePanel::restoreDefaults()
     }
     loadRegionForCurrentView();
 
+    // 坐标轴量程：恢复三个视图各自的 XLim/YLim/ZLim（"auto,lo,hi;auto,lo,hi;auto,lo,hi"）
+    for (int i = 0; i < 3; ++i) {
+        const QString key = QStringLiteral("point3d.axis_limits.%1").arg(regionKey(i));
+        const QString joined = app::settings().value(key, QString()).toString();
+        if (joined.isEmpty())
+            continue;
+        const QStringList axes = joined.split(QLatin1Char(';'));
+        if (axes.size() != 3)
+            continue;
+        Point3dAxisRanges ranges;
+        for (int a = 0; a < 3; ++a) {
+            const QStringList parts = axes.at(a).split(QLatin1Char(','));
+            if (parts.size() != 3)
+                continue;
+            ranges.axis[a].autoMode = parts.at(0).toInt() != 0;
+            ranges.axis[a].lo = parts.at(1).toDouble();
+            ranges.axis[a].hi = parts.at(2).toDouble();
+        }
+        m_canvas->setAxisRanges(Point3dViewMode(i), ranges);
+    }
+    loadAxisRangesForCurrentView();
+
     m_restoring = prevRestoring;
 }
 
@@ -625,8 +714,9 @@ void Point3dSidePanel::onViewModeChanged()
     const int mode = m_viewCombo->currentData().toInt();
     m_canvas->setViewMode(Point3dViewMode(mode));
     emit viewModeChanged(Point3dViewMode(mode));
-    // 切视图：加载该视图自己的区域筛选（三行标签 + 数值 + 是否已应用）
+    // 切视图：加载该视图自己的区域筛选与坐标轴量程
     loadRegionForCurrentView();
+    loadAxisRangesForCurrentView();
     if (m_restoring)
         return;
     const char *key = mode == int(Point3dViewMode::RAF) ? "raf"
@@ -899,6 +989,8 @@ void Point3dSidePanel::applyRegion()
 
     m_canvas->setRegionBox(r);
     m_canvas->setRegionFilter(r);           // 归一化改为区间、数据裁剪 -> 视图放大到框内
+    m_canvas->resetAxisRanges(Point3dViewMode(vi));   // 新筛选区间成为三轴自动量程
+    loadAxisRangesForCurrentView();
     persistRegion(vi);
     updateRegionButtons();
     m_canvas->repaint();
@@ -925,6 +1017,8 @@ void Point3dSidePanel::resetRegion()
 
     m_canvas->setRegionFilter(Point3dRegion());
     m_canvas->setRegionBox(regionBoxVisible() ? st.region : Point3dRegion());
+    m_canvas->resetAxisRanges(Point3dViewMode(vi));   // 回到全量：三轴量程恢复自动
+    loadAxisRangesForCurrentView();
     persistRegion(vi);
     updateRegionButtons();
     emit statusChanged();
@@ -1062,4 +1156,114 @@ void Point3dSidePanel::restoreRegionsFromJson(const QJsonArray &regions)
         m_viewRegions[i].region.z0 = ro.value(QStringLiteral("z0")).toDouble();
         m_viewRegions[i].region.z1 = ro.value(QStringLiteral("z1")).toDouble();
     }
+}
+
+// ---------------------------------------------------------------------------
+//  坐标轴量程（MATLAB XLim / YLim / ZLim）：自动跟随数据，手动固定
+// ---------------------------------------------------------------------------
+void Point3dSidePanel::loadAxisRangesForCurrentView()
+{
+    if (!m_canvas)
+        return;
+    const Point3dViewMode mode = m_canvas->viewMode();
+    QString xl, yl, zl;
+    regionAxisTitles(mode, &xl, &yl, &zl);
+    const QString titles[3] = { xl, yl, zl };
+
+    m_limitLoading = true;
+    for (int i = 0; i < 3; ++i) {
+        const Point3dAxisRange r = m_canvas->axisRange(mode, i);
+        const QPair<double, double> eff = m_canvas->effectiveAxisRange(i);
+        m_limitAxisLabel[i]->setText(titles[i]);
+        m_limitAuto[i]->setChecked(r.autoMode);
+        m_limitMin[i]->setValue(r.autoMode ? eff.first : r.lo);
+        m_limitMax[i]->setValue(r.autoMode ? eff.second : r.hi);
+        m_limitMin[i]->setEnabled(!r.autoMode);
+        m_limitMax[i]->setEnabled(!r.autoMode);
+    }
+    m_limitLoading = false;
+}
+
+void Point3dSidePanel::onAxisAutoToggled(int axis, bool automatic)
+{
+    if (m_limitLoading || m_restoring)
+        return;
+    const Point3dViewMode mode = m_canvas->viewMode();
+    Point3dAxisRange r = m_canvas->axisRange(mode, axis);
+    r.autoMode = automatic;
+    if (!automatic) {
+        const QPair<double, double> eff = m_canvas->effectiveAxisRange(axis);
+        r.lo = eff.first;
+        r.hi = eff.second;
+    }
+    m_canvas->setAxisRange(mode, axis, r);
+    schedulePersistAxisRanges();
+    emit statusChanged();
+}
+
+void Point3dSidePanel::onAxisLimitEdited(int axis)
+{
+    if (m_limitLoading || m_restoring)
+        return;
+    if (m_limitAuto[axis]->isChecked())
+        return;
+    const double lo = m_limitMin[axis]->value();
+    const double hi = m_limitMax[axis]->value();
+    if (!(hi > lo)) {
+        emit statusMessage(QStringLiteral("坐标轴量程：下限必须小于上限"));
+        loadAxisRangesForCurrentView();
+        return;
+    }
+    Point3dAxisRange r;
+    r.autoMode = false;
+    r.lo = lo;
+    r.hi = hi;
+    m_canvas->setAxisRange(m_canvas->viewMode(), axis, r);
+    schedulePersistAxisRanges();
+    emit statusChanged();
+}
+
+void Point3dSidePanel::onCanvasAxisRangesChanged()
+{
+    loadAxisRangesForCurrentView();
+    schedulePersistAxisRanges();
+}
+
+void Point3dSidePanel::persistAxisRanges()
+{
+    for (int mode = 0; mode < 3; ++mode) {
+        const Point3dAxisRanges r = m_canvas->axisRanges(Point3dViewMode(mode));
+        bool anyManual = false;
+        for (int a = 0; a < 3; ++a)
+            anyManual = anyManual || !r.axis[a].autoMode;
+        const QString key = QStringLiteral("point3d.axis_limits.%1").arg(regionKey(mode));
+        if (!anyManual) {
+            app::removeValue(key);
+            continue;
+        }
+        QStringList parts;
+        for (int a = 0; a < 3; ++a) {
+            parts << QStringLiteral("%1,%2,%3")
+                         .arg(r.axis[a].autoMode ? 1 : 0)
+                         .arg(r.axis[a].lo, 0, 'g', 12)
+                         .arg(r.axis[a].hi, 0, 'g', 12);
+        }
+        app::setValue(key, parts.join(QLatin1Char(';')));
+    }
+}
+
+void Point3dSidePanel::schedulePersistAxisRanges()
+{
+    if (m_restoring || !m_limitSaveTimer)
+        return;
+    m_limitSaveTimer->start();
+}
+
+void Point3dSidePanel::flushAxisRanges()
+{
+    if (m_restoring)
+        return;
+    if (m_limitSaveTimer && m_limitSaveTimer->isActive())
+        m_limitSaveTimer->stop();
+    persistAxisRanges();
 }
