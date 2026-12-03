@@ -13,6 +13,7 @@
 
 class QAction;
 class QComboBox;
+class QDialog;
 class QLabel;
 class QProgressBar;
 class QPushButton;
@@ -115,6 +116,7 @@ protected:
 private:
     void buildUi();
     void setSidePanelPage(int page, bool show);   // 0=设置 1=高级
+    void showHelp();                              // 打开操作教程（非模态，可反复查看）
     void syncViewMenuChecks(Point3dViewMode mode);
     void recomputeContinuityNow(const ContinuityConfig &cfg);
     void startPendingContinuity();
@@ -145,6 +147,8 @@ private:
     Point3dAdvancedPanel *m_sideAdvanced = nullptr;
     QPushButton *m_settingsBtn = nullptr;   // 顶部「设置」按钮：切换设置侧栏
     QPushButton *m_advancedBtn = nullptr;   // 顶部「高级」按钮：切换高级参数侧栏
+    QPushButton *m_helpBtn = nullptr;       // 顶部「帮助」按钮：打开操作教程
+    QDialog *m_helpDialog = nullptr;        // 教程弹窗（非模态，复用同一个）
     QPushButton *m_backAllBtn = nullptr;    // 顶部「返回全部」按钮：仅在单独显示时出现
     QAction *m_viewActions[3] = { nullptr, nullptr, nullptr };
     QAction *m_importAction = nullptr;   // 文件 → 导入点迹（导入中禁用）

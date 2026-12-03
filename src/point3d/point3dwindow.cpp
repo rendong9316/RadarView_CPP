@@ -18,10 +18,12 @@
 #include <QComboBox>
 #include <QDateTime>
 #include <QDialog>
+#include <QDialogButtonBox>
 #include <QDir>
 #include <QDoubleSpinBox>
 #include <QFileDialog>
 #include <QFileInfo>
+#include <QFrame>
 #include <QHBoxLayout>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -32,6 +34,7 @@
 #include <QPointer>
 #include <QProgressBar>
 #include <QPushButton>
+#include <QScrollArea>
 #include <QSet>
 #include <QShortcut>
 #include <QSignalBlocker>
@@ -115,6 +118,97 @@ QString toolbarQss()
         " border: 1px solid var(--border-primary); selection-background-color: var(--dropdown-hover);"
         " selection-color: var(--text-primary); }")
         .arg(ui::uiFamilies());
+}
+
+// 点迹三维窗口操作教程：MATLAB 风格单轴量程、区域筛选与常用鼠标操作
+QDialog *createPoint3dHelpDialog(QWidget *parent)
+{
+    QDialog *dlg = new QDialog(parent);
+    dlg->setObjectName(QStringLiteral("point3dHelpDialog"));
+    dlg->setWindowTitle(QStringLiteral("点迹三维窗口操作帮助"));
+    dlg->resize(ui::sz(700), ui::sz(660));
+    dlg->setAttribute(Qt::WA_DeleteOnClose);
+
+    QVBoxLayout *lay = new QVBoxLayout(dlg);
+    lay->setContentsMargins(ui::sz(12), ui::sz(12), ui::sz(12), ui::sz(12));
+    lay->setSpacing(ui::sz(8));
+
+    QScrollArea *scroll = new QScrollArea(dlg);
+    scroll->setObjectName(QStringLiteral("point3dHelpScroll"));
+    scroll->setWidgetResizable(true);
+    scroll->setFrameShape(QFrame::NoFrame);
+
+    QLabel *text = new QLabel(scroll);
+    text->setObjectName(QStringLiteral("point3dHelpText"));
+    text->setTextFormat(Qt::RichText);
+    text->setWordWrap(true);
+    text->setAlignment(Qt::AlignTop | Qt::AlignLeft);
+    text->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    text->setContentsMargins(ui::sz(8), ui::sz(8), ui::sz(8), ui::sz(8));
+    text->setText(QStringLiteral(R"HTML(
+<h2>点迹三维窗口操作教程</h2>
+<p>本窗口按 MATLAB 三维坐标轴的习惯操作：X/Y/Z 三个轴可以各自调整显示量程，
+用来按量测误差平衡各维度的显示比例（例如把方位噪声压窄，让船目标航迹更连续）。</p>
+
+<h3>一、单轴缩放与平移（对应 MATLAB 的 XLim / YLim / ZLim）</h3>
+<ul>
+<li><b>悬停刻度轴 + 滚轮</b>：只缩放这一条轴，以鼠标所指的数值为锚点；上滚放大（量程收窄），下滚缩小（量程变宽）。</li>
+<li><b>拖动刻度轴</b>：只沿这条轴平移量程，不会旋转视角。</li>
+<li><b>双击刻度轴</b>：这一条轴恢复「自动」量程。</li>
+<li><b>绘图区滚轮</b>：X/Y/Z 三轴同时缩放，这是 MATLAB 三维的默认滚轮行为——改的是坐标轴量程，不是相机远近。</li>
+<li><b>Ctrl + 滚轮</b>：相机整体缩放（立方体整体变大变小，刻度数值不变）。</li>
+<li><b>双击画布空白处</b>：相机和三轴量程一起复位。</li>
+</ul>
+
+<h3>二、侧栏「坐标轴量程」</h3>
+<ul>
+<li>每个轴都有「自动」勾选框：勾选时跟随数据量程；有区域筛选时跟随筛选区间。</li>
+<li>取消「自动」后可以输入下限 / 上限，数值含义与 MATLAB 的 <b>XLim / YLim / ZLim</b> 相同。</li>
+<li>「全部自动」一次恢复三轴；手动量程和自动量程都会按视图分别保存（距离-速度、距离-方位、速度-方位各一套）。</li>
+</ul>
+
+<h3>三、和区域筛选的关系</h3>
+<ul>
+<li>区域筛选负责「裁掉哪些点」，坐标轴量程负责「这些点怎么显示」。</li>
+<li>点「应用」或「重置」区域筛选时，三轴量程会回到自动，视图重新贴合筛选框。</li>
+<li>量程只影响显示，不删除数据；手动量程收窄后，超出立方体的点、航迹和区域框会按 MATLAB 语义被裁剪掉。</li>
+</ul>
+
+<h3>四、船目标 / 杂波调参建议</h3>
+<ol>
+<li>先用「区域筛选」把船所在的距离、方位、帧范围框出来并应用。</li>
+<li>观察哪一维最「散」——通常方位方向最明显，因为方位量测误差相对较大。</li>
+<li>把鼠标移到方位刻度轴上滚动，或取消「自动」后把上下限拉开，压缩方位方向的噪声。</li>
+<li>距离、速度轴保持自动或按需微调，直到航迹看起来连续、杂波不再占满屏幕。</li>
+</ol>
+
+<h3>五、其它常用操作</h3>
+<ul>
+<li><b>左键拖拽空白</b>：旋转视角；<b>右键拖拽</b>：平移视图。</li>
+<li><b>左键单击航迹</b>：高亮聚焦并联动主地图；<b>双击航迹</b>：单独显示；点空白、按 Esc 或顶栏「← 返回全部」退出单独显示。</li>
+<li><b>P / T / L</b>：切换点迹、航迹、编号标签；悬停点迹可查看距离、方位、速度、SNR 等信息。</li>
+<li>底部回放条只回放本窗口的数据，与主窗口时间轴相互独立；拖动帧进度条时自动暂停，松手继续。</li>
+<li>侧栏「叠加航迹」列表可勾选显隐、过滤批号/文件名，也可以从数据库重新选择航迹。</li>
+</ul>
+
+<p>提示：所有量程与区域筛选都会随窗口会话保存，下次启动按「启动时恢复」设置自动还原。</p>
+)HTML"));
+    scroll->setWidget(text);
+    lay->addWidget(scroll, 1);
+
+    QDialogButtonBox *box = new QDialogButtonBox(QDialogButtonBox::Close, dlg);
+    box->button(QDialogButtonBox::Close)->setText(QStringLiteral("关闭"));
+    QObject::connect(box, &QDialogButtonBox::rejected, dlg, &QDialog::close);
+    lay->addWidget(box);
+
+    setThemedStyle(dlg, ui::dialogQss() + QStringLiteral(
+        "QLabel#point3dHelpText { color: var(--text-primary); background: transparent;"
+        " font-family: %1; font-size: 12px; }"
+        "QScrollArea#point3dHelpScroll { background: var(--bg-primary);"
+        " border: 1px solid var(--border-primary); border-radius: 4px; }"
+        "QScrollArea#point3dHelpScroll > QWidget > QWidget { background: var(--bg-primary); }")
+        .arg(ui::uiFamilies()));
+    return dlg;
 }
 
 } // namespace
@@ -862,7 +956,7 @@ void Point3dWindow::buildUi()
     QAction *actResetView = viewMenu->addAction(QStringLiteral("重置视角"));
     connect(actResetView, &QAction::triggered, m_canvas, &Point3dCanvas::resetCamera);
 
-    // 顶部导航：菜单 + 「设置」「高级」按钮（点一下展开/收起对应的左侧侧栏）
+    // 顶部导航：菜单 + 「设置」「高级」「帮助」按钮（帮助紧贴高级右侧）
     QWidget *navBar = new QWidget(this);
     navBar->setObjectName(QStringLiteral("point3dNavBar"));
     navBar->setAttribute(Qt::WA_StyledBackground, true);
@@ -876,6 +970,10 @@ void Point3dWindow::buildUi()
     m_advancedBtn = new QPushButton(QStringLiteral("高级"), navBar);
     m_advancedBtn->setCheckable(true);
     m_advancedBtn->setToolTip(QStringLiteral("展开 / 收起左侧「高级参数」侧栏"));
+    m_helpBtn = new QPushButton(QStringLiteral("帮助"), navBar);
+    m_helpBtn->setObjectName(QStringLiteral("point3dHelpBtn"));
+    m_helpBtn->setCursor(Qt::PointingHandCursor);
+    m_helpBtn->setToolTip(QStringLiteral("打开操作教程：单轴缩放、区域筛选、鼠标与回放操作"));
     m_backAllBtn = new QPushButton(QStringLiteral("← 返回全部 (Esc)"), navBar);
     m_backAllBtn->setObjectName(QStringLiteral("point3dBackAllBtn"));
     m_backAllBtn->setCursor(Qt::PointingHandCursor);
@@ -883,6 +981,7 @@ void Point3dWindow::buildUi()
     m_backAllBtn->hide();
     nav->addWidget(m_settingsBtn);
     nav->addWidget(m_advancedBtn);
+    nav->addWidget(m_helpBtn);          // 紧贴「高级」右侧
     nav->addStretch(1);
     nav->addWidget(m_backAllBtn);
     root->addWidget(navBar);
@@ -996,6 +1095,7 @@ void Point3dWindow::buildUi()
         const bool show = m_sidePanel->isHidden() || m_sideStack->currentIndex() != 1;
         setSidePanelPage(1, show);
     });
+    connect(m_helpBtn, &QPushButton::clicked, this, &Point3dWindow::showHelp);
 
     // 设置页 / 高级页信号
     connect(m_backAllBtn, &QPushButton::clicked, this, &Point3dWindow::clearIsolation);
@@ -1437,6 +1537,21 @@ void Point3dWindow::setSidePanelPage(int page, bool show)
         app::setValue(QStringLiteral("point3d.side_panel"), visible);
         app::setValue(QStringLiteral("point3d.side_page"), m_sideStack->currentIndex());
     }
+}
+
+// 操作教程：非模态，方便一边看一边在画布上试；已打开时只前置
+void Point3dWindow::showHelp()
+{
+    if (m_helpDialog) {
+        m_helpDialog->show();
+        m_helpDialog->raise();
+        m_helpDialog->activateWindow();
+        return;
+    }
+    QDialog *dlg = createPoint3dHelpDialog(this);
+    m_helpDialog = dlg;
+    connect(dlg, &QObject::destroyed, this, [this]() { m_helpDialog = nullptr; });
+    dlg->show();
 }
 
 void Point3dWindow::exportCanvasImage()

@@ -42,6 +42,7 @@
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QLabel>
+#include <QLayout>
 #include <QLineEdit>
 #include <QListWidget>
 #include <QLocale>
@@ -692,6 +693,35 @@ int runPointTest(const QString &input, const QString &trackFile)
             setBtn->click();
             QApplication::processEvents();
             check(stack->currentIndex() == 0, QStringLiteral("点「设置」切回设置页"));
+        }
+
+        // 「帮助」按钮紧贴「高级」右侧，打开非模态操作教程
+        {
+            QPushButton *helpBtn = w1->findChild<QPushButton *>(QStringLiteral("point3dHelpBtn"));
+            check(helpBtn != nullptr, QStringLiteral("顶部有「帮助」按钮"));
+            if (helpBtn) {
+                QWidget *navBar = helpBtn->parentWidget();
+                const int helpIdx = navBar && navBar->layout() ? navBar->layout()->indexOf(helpBtn) : -1;
+                const int advIdx = advBtn && navBar && navBar->layout()
+                                       ? navBar->layout()->indexOf(advBtn) : -2;
+                check(helpIdx > 0 && helpIdx == advIdx + 1,
+                      QStringLiteral("「帮助」紧贴「高级」右侧"));
+                helpBtn->click();
+                QApplication::processEvents();
+                QDialog *dlg = w1->findChild<QDialog *>(QStringLiteral("point3dHelpDialog"));
+                check(dlg != nullptr && dlg->isVisible(),
+                      QStringLiteral("「帮助」打开操作教程"));
+                if (dlg) {
+                    QLabel *text = dlg->findChild<QLabel *>(QStringLiteral("point3dHelpText"));
+                    check(text && text->text().contains(QStringLiteral("单轴缩放"))
+                              && text->text().contains(QStringLiteral("XLim")),
+                          QStringLiteral("教程包含单轴缩放 / XLim 说明"));
+                    dlg->grab().save(QCoreApplication::applicationDirPath()
+                                     + QStringLiteral("/pointtest_help.png"));
+                    dlg->close();
+                    QApplication::processEvents();
+                }
+            }
         }
         QApplication::processEvents();
         w1->grab().save(QCoreApplication::applicationDirPath()
